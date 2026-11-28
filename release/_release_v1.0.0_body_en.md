@@ -17,31 +17,31 @@ It began as a C# WPF application and has been rewritten in Rust (`eframe` / `egu
 
 Each attached drive gets a card with its volume label, filesystem, free and total capacity, and an SSD or HDD indicator ring. Tick the checkbox in the top-left to include a drive in the run.
 
-![Disk defrag tab](https://raw.githubusercontent.com/ussoewwin/Smart-Defrag-clean/v1.0.0/png/01_main.png)
+![Disk defrag tab](https://github.com/ussoewwin/Smart-Defrag-clean/releases/download/v1.0.0/01_main.png)
 
 ### Optimization in progress — cluster map
 
 The status line reports the current stage and percentage. The cluster map repaints as analysis and TRIM advance, and the legend below it names each block state.
 
-![Optimization progress with cluster map](https://raw.githubusercontent.com/ussoewwin/Smart-Defrag-clean/v1.0.0/png/04_progress_map.png)
+![Optimization progress with cluster map](https://github.com/ussoewwin/Smart-Defrag-clean/releases/download/v1.0.0/04_progress_map.png)
 
 ### Optimization in progress — per-file detail
 
 The detail view replaces the map with a table of file name, path, size, fragment count, starting LCN, cluster length, and state, followed by the statistic badges.
 
-![Optimization progress with detail table](https://raw.githubusercontent.com/ussoewwin/Smart-Defrag-clean/v1.0.0/png/05_progress_detail.png)
+![Optimization progress with detail table](https://github.com/ussoewwin/Smart-Defrag-clean/releases/download/v1.0.0/05_progress_detail.png)
 
 ### Boot-time defrag
 
 A master toggle, five target checkboxes, and the history table of the files handled by previous runs.
 
-![Boot-time defrag tab](https://raw.githubusercontent.com/ussoewwin/Smart-Defrag-clean/v1.0.0/png/03_boot.png)
+![Boot-time defrag tab](https://github.com/ussoewwin/Smart-Defrag-clean/releases/download/v1.0.0/03_boot.png)
 
 ### Settings
 
 Language selection, applied with **Apply** or **OK**, plus start-with-Windows and minimize-to-tray-on-close.
 
-![Settings dialog](https://raw.githubusercontent.com/ussoewwin/Smart-Defrag-clean/v1.0.0/png/02_settings.png)
+![Settings dialog](https://github.com/ussoewwin/Smart-Defrag-clean/releases/download/v1.0.0/02_settings.png)
 
 ## Installation
 
