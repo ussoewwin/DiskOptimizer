@@ -32,8 +32,8 @@
 ## Build
 
 ```powershell
-git clone https://github.com/ussoewwin/DiskOptimizer.git
-cd DiskOptimizer
+git clone https://github.com/ussoewwin/Windows-Disk-Optimizer.git
+cd Windows-Disk-Optimizer
 cargo build --release
 ```
 
