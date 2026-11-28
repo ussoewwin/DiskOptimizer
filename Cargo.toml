@@ -1,6 +1,6 @@
 [package]
 name = "diskoptimizer"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Open-source Windows storage optimization, SSD TRIM, and boot-time defragmentation utility"
 license = "MIT"
@@ -13,7 +13,7 @@ path = "src/main.rs"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 ico = "0.3"
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_HiDpi"] }
 
 [profile.release]
 opt-level = 3

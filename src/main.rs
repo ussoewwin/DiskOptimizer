@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cleanup;
 mod i18n;
 mod settings;
 mod win;
@@ -151,6 +152,14 @@ pub struct App {
     saved_once: bool,
     cap_rx: Option<Receiver<Vec<(u64, u64, f64)>>>,
     logo_texture: egui::TextureHandle,
+    cleanup_chk: [bool; cleanup::CLEANUP_COUNT],
+    cleanup_stats: Vec<cleanup::CleanupItemStats>,
+    cleanup_scanned: bool,
+    cleanup_scan_rx: Option<Receiver<Vec<cleanup::CleanupItemStats>>>,
+    cleanup_run_rx: Option<Receiver<cleanup::CleanupEvent>>,
+    cleanup_progress: f32,
+    cleanup_logs: Vec<String>,
+    cleanup_summary_msg: String,
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -221,6 +230,20 @@ impl App {
                 boot_chk[i] = v.eq_ignore_ascii_case("true");
             }
         }
+        let mut cleanup_chk = [true; cleanup::CLEANUP_COUNT];
+        let cleanup_keys = [
+            "Cleanup_Glary",
+            "Cleanup_Cargo",
+            "Cleanup_Python",
+            "Cleanup_Cache",
+            "Cleanup_Installer",
+            "Cleanup_WinSxS",
+        ];
+        for (i, k) in cleanup_keys.iter().enumerate() {
+            if let Some(v) = cfg.get(*k) {
+                cleanup_chk[i] = v.eq_ignore_ascii_case("true");
+            }
+        }
         let mut app = App {
             lang,
             tab: 0,
@@ -248,6 +271,14 @@ impl App {
             saved_once: false,
             cap_rx: None,
             logo_texture,
+            cleanup_chk,
+            cleanup_stats: vec![cleanup::CleanupItemStats::default(); cleanup::CLEANUP_COUNT],
+            cleanup_scanned: false,
+            cleanup_scan_rx: None,
+            cleanup_run_rx: None,
+            cleanup_progress: 0.0,
+            cleanup_logs: Vec::new(),
+            cleanup_summary_msg: String::new(),
         };
         app.reset_map(70.0, true);
         app.load_boot_rows();
@@ -317,6 +348,17 @@ impl App {
         let keys = ["BootTime_Pagefile", "BootTime_Mft", "BootTime_System", "BootTime_Registry", "BootTime_Specified"];
         for (i, k) in keys.iter().enumerate() {
             lines.push(format!("{}={}", k, if self.boot_chk[i] { "True" } else { "False" }));
+        }
+        let cleanup_keys = [
+            "Cleanup_Glary",
+            "Cleanup_Cargo",
+            "Cleanup_Python",
+            "Cleanup_Cache",
+            "Cleanup_Installer",
+            "Cleanup_WinSxS",
+        ];
+        for (i, k) in cleanup_keys.iter().enumerate() {
+            lines.push(format!("{}={}", k, if self.cleanup_chk[i] { "True" } else { "False" }));
         }
         settings::save(&lines);
         self.saved_once = true;
@@ -497,6 +539,67 @@ impl App {
                     self.cap_rx = Some(rx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.cleanup_scan_rx.take() {
+            match rx.try_recv() {
+                Ok(stats) => {
+                    self.cleanup_stats = stats;
+                    self.cleanup_scanned = true;
+                    self.status_text = t(self.lang, "Ready").to_string();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.cleanup_scan_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.cleanup_run_rx.take() {
+            let mut still_running = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(cleanup::CleanupEvent::Log(msg)) => {
+                        self.cleanup_logs.push(msg);
+                        if self.cleanup_logs.len() > 500 {
+                            self.cleanup_logs.drain(0..100);
+                        }
+                    }
+                    Ok(cleanup::CleanupEvent::Progress(p)) => {
+                        self.cleanup_progress = p.clamp(0.0, 1.0);
+                    }
+                    Ok(cleanup::CleanupEvent::ItemDone { idx, deleted_files, freed_bytes }) => {
+                        if idx < self.cleanup_stats.len() {
+                            self.cleanup_stats[idx].files =
+                                self.cleanup_stats[idx].files.saturating_sub(deleted_files);
+                            self.cleanup_stats[idx].bytes =
+                                self.cleanup_stats[idx].bytes.saturating_sub(freed_bytes);
+                        }
+                    }
+                    Ok(cleanup::CleanupEvent::Finished { total_files, total_bytes }) => {
+                        still_running = false;
+                        self.cleanup_progress = 1.0;
+                        let gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let msg = fill(
+                            t(self.lang, "CleanDoneMsg"),
+                            &[Arg::from(total_files), Arg::from(gb)],
+                        );
+                        self.cleanup_summary_msg = msg.clone();
+                        self.status_text = msg;
+                        if !self.drives.is_empty() {
+                            let letters: Vec<String> = self.drives.iter().map(|d| d.letter.clone()).collect();
+                            self.cap_rx = Some(win::refresh_capacities_async(letters));
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        still_running = false;
+                        break;
+                    }
+                }
+            }
+            if still_running {
+                self.cleanup_run_rx = Some(rx);
             }
         }
         if self.prog.is_none() || !self.view_progress {
@@ -920,7 +1023,11 @@ impl App {
             Stroke::new(1.0_f32, C_BORDER),
         );
         // Pill-style segmented navigation (original workbench header)
-        let labels = [t(self.lang, "TabDisk"), t(self.lang, "TabBoot")];
+        let labels = [
+            t(self.lang, "TabDisk"),
+            t(self.lang, "TabBoot"),
+            t(self.lang, "TabCleanup"),
+        ];
         let mut x = rect.min.x + 22.0;
         for (i, label) in labels.iter().enumerate() {
             let w = 200.0;
@@ -942,8 +1049,12 @@ impl App {
             );
             if resp.clicked() {
                 self.tab = i;
-                if i == 1 {
+                if i != 0 {
                     self.view_progress = false;
+                }
+                if i == 2 && !self.cleanup_scanned && self.cleanup_scan_rx.is_none() {
+                    self.cleanup_scan_rx = Some(cleanup::scan_async());
+                    self.status_text = t(self.lang, "BtnScanning").to_string();
                 }
             }
             x += w + 10.0;
@@ -1991,6 +2102,211 @@ impl App {
         p.circle_filled(Pos2::new(cx, cy), 5.0, C_CYAN);
     }
 
+    fn cleanup_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let lang = self.lang;
+        let scanning = self.cleanup_scan_rx.is_some();
+        let running = self.cleanup_run_rx.is_some();
+        let busy = scanning || running;
+
+        // Subtitle
+        ui.painter().text(
+            Pos2::new(rect.min.x, rect.min.y + 4.0),
+            Align2::LEFT_TOP,
+            t(lang, "CleanSub"),
+            FontId::proportional(12.0),
+            C_TEXT2,
+        );
+
+        // Top summary & action strip
+        let head = Rect::from_min_size(
+            Pos2::new(rect.min.x, rect.min.y + 26.0),
+            Vec2::new(rect.width(), 54.0),
+        );
+        {
+            let p = ui.painter();
+            p.rect_filled(head, CornerRadius::same(8), C_CARD_BG);
+            p.rect_stroke(head, CornerRadius::same(8), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+
+            let mut sel_bytes = 0u64;
+            let mut sel_files = 0usize;
+            for i in 0..5 {
+                if self.cleanup_chk[i] && i < self.cleanup_stats.len() {
+                    sel_bytes = sel_bytes.saturating_add(self.cleanup_stats[i].bytes);
+                    sel_files += self.cleanup_stats[i].files;
+                }
+            }
+            let summary_txt = if !self.cleanup_summary_msg.is_empty() && !running {
+                self.cleanup_summary_msg.clone()
+            } else {
+                fill(
+                    t(lang, "CleanSummary"),
+                    &[
+                        Arg::from(sel_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                        Arg::from(sel_files),
+                    ],
+                )
+            };
+            p.text(
+                Pos2::new(head.min.x + 16.0, head.center().y),
+                Align2::LEFT_CENTER,
+                summary_txt,
+                FontId::proportional(13.5),
+                if !self.cleanup_summary_msg.is_empty() && !running { C_GREEN } else { C_TEXT },
+            );
+        }
+
+        // Scan & Run buttons
+        let run_r = Rect::from_min_size(
+            Pos2::new(head.max.x - 186.0, head.center().y - 17.0),
+            Vec2::new(172.0, 34.0),
+        );
+        let scan_r = Rect::from_min_size(
+            Pos2::new(run_r.min.x - 120.0, head.center().y - 17.0),
+            Vec2::new(110.0, 34.0),
+        );
+        let any_checked = self.cleanup_chk.iter().any(|&b| b);
+        let scan_label = if scanning { t(lang, "BtnScanning") } else { t(lang, "BtnScan") };
+        let run_label = if running { t(lang, "BtnCleaning") } else { t(lang, "BtnRunCleanup") };
+
+        if self.button(ui, scan_r, scan_label, C_FIELD_BG, C_TEXT, 12.0, 6, !busy).clicked() && !busy {
+            self.cleanup_summary_msg.clear();
+            self.cleanup_scan_rx = Some(cleanup::scan_async());
+            self.status_text = t(lang, "BtnScanning").to_string();
+        }
+        if self.button(ui, run_r, run_label, C_ACCENT, Color32::from_rgb(8, 24, 18), 12.5, 6, !busy && any_checked).clicked()
+            && !busy
+            && any_checked
+        {
+            self.cleanup_logs.clear();
+            self.cleanup_summary_msg.clear();
+            self.cleanup_progress = 0.0;
+            self.cleanup_run_rx = Some(cleanup::run_cleanup_async(self.cleanup_chk));
+            self.status_text = t(lang, "BtnCleaning").to_string();
+        }
+
+        // Items card (6 rows)
+        let card_top = head.max.y + 12.0;
+        let card_h = 206.0;
+        let card = Rect::from_min_size(Pos2::new(rect.min.x, card_top), Vec2::new(rect.width(), card_h));
+        ui.painter().rect_filled(card, CornerRadius::same(6), C_CARD_BG);
+        ui.painter().rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+
+        let keys = [
+            "CleanItemGlary",
+            "CleanItemCargo",
+            "CleanItemPython",
+            "CleanItemCache",
+            "CleanItemInstaller",
+            "CleanItemWinSxS",
+        ];
+        let mut cy = card.min.y + 10.0;
+        for (i, key) in keys.iter().enumerate() {
+            let row_r = Rect::from_min_size(Pos2::new(card.min.x + 12.0, cy), Vec2::new(card.width() - 24.0, 30.0));
+            let checked = self.cleanup_chk[i];
+            let box_r = Rect::from_center_size(Pos2::new(row_r.min.x + 10.0, row_r.center().y), Vec2::splat(16.0));
+
+            let resp = put_button(ui, row_r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 4);
+            if resp.hovered() && !busy {
+                ui.painter().rect_filled(row_r, CornerRadius::same(4), C_FIELD_BG.linear_multiply(0.6));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let p = ui.painter();
+            p.rect_filled(box_r, CornerRadius::same(3), if checked { C_ACCENT } else { C_FIELD_BG });
+            p.rect_stroke(box_r, CornerRadius::same(3), Stroke::new(1.0, C_FIELD_BORDER), StrokeKind::Inside);
+            if checked {
+                p.text(box_r.center(), Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), Color32::from_rgb(8, 24, 18));
+            }
+            p.text(
+                Pos2::new(box_r.max.x + 10.0, row_r.center().y),
+                Align2::LEFT_CENTER,
+                t(lang, *key),
+                FontId::proportional(12.0),
+                C_TEXT,
+            );
+
+            // Right-side size badge
+            let stat = self.cleanup_stats.get(i).cloned().unwrap_or_default();
+            let right_txt = if !self.cleanup_scanned && scanning {
+                "...".to_string()
+            } else if i == 5 {
+                t(lang, "CleanDismNote").to_string()
+            } else if i == 4 {
+                let gb = stat.bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let prot = fill(t(lang, "CleanProtected"), &[Arg::from(stat.protected)]);
+                format!("{:.2} GB  ({})  |  {}", gb, stat.files, prot)
+            } else {
+                let gb = stat.bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let mb = stat.bytes as f64 / (1024.0 * 1024.0);
+                if gb >= 0.1 {
+                    format!("{:.2} GB  ({})", gb, stat.files)
+                } else {
+                    format!("{:.1} MB  ({})", mb, stat.files)
+                }
+            };
+            let right_col = if i < 5 && stat.bytes >= 500 * 1024 * 1024 { C_AMBER } else { C_TEXT2 };
+            p.text(
+                Pos2::new(row_r.max.x - 8.0, row_r.center().y),
+                Align2::RIGHT_CENTER,
+                right_txt,
+                FontId::proportional(11.5),
+                right_col,
+            );
+
+            if resp.clicked() && !busy {
+                self.cleanup_chk[i] = !checked;
+                self.save_settings();
+            }
+            cy += 31.0;
+        }
+
+        // Progress bar
+        let bar_y = card.max.y + 10.0;
+        let bar_r = Rect::from_min_size(Pos2::new(rect.min.x, bar_y), Vec2::new(rect.width(), 6.0));
+        ui.painter().rect_filled(bar_r, CornerRadius::same(3), C_BORDER);
+        if self.cleanup_progress > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar_r.min, Vec2::new(bar_r.width() * self.cleanup_progress, 6.0)),
+                CornerRadius::same(3),
+                C_ACCENT,
+            );
+        }
+
+        // Log console
+        let log_title_y = bar_r.max.y + 14.0;
+        ui.painter().text(
+            Pos2::new(rect.min.x, log_title_y),
+            Align2::LEFT_CENTER,
+            t(lang, "CleanLogHeader"),
+            FontId::proportional(12.0),
+            C_TEXT2,
+        );
+        let log_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x, log_title_y + 12.0),
+            Vec2::new(rect.width(), (rect.max.y - log_title_y - 16.0).max(70.0)),
+        );
+        ui.painter().rect_filled(log_rect, CornerRadius::same(6), C_TITLE_BG);
+        ui.painter().rect_stroke(log_rect, CornerRadius::same(6), Stroke::new(1.0, C_BORDER), StrokeKind::Inside);
+
+        let inner_log = log_rect.shrink(8.0);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_log)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut child, |ui| {
+                for line in &self.cleanup_logs {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .font(FontId::monospace(11.0))
+                            .color(C_TEXT2),
+                    );
+                }
+            });
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, C_TITLE_BG);
         ui.painter().line_segment(
@@ -2262,9 +2578,12 @@ impl eframe::App for App {
                         let r = content.shrink2(Vec2::new(24.0, 20.0));
                         self.main_view(ui, r);
                     }
-                } else {
+                } else if self.tab == 1 {
                     let r = content.shrink2(Vec2::new(36.0, 16.0));
                     self.boot_view(ui, r);
+                } else {
+                    let r = content.shrink2(Vec2::new(36.0, 14.0));
+                    self.cleanup_view(ui, r);
                 }
                 let foot_rect = Rect::from_min_size(
                     Pos2::new(full.min.x, full.max.y - foot_h),
