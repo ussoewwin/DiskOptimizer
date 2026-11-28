@@ -810,7 +810,7 @@ impl App {
             Pos2::new(rect.min.x + 44.0, rect.min.y),
             Pos2::new(rect.max.x - 3.0 * 46.0 - 4.0, rect.max.y),
         );
-        let drag_resp = ui.interact(drag_rect, egui::Id::new("sdc-titlebar"), Sense::click_and_drag());
+        let drag_resp = ui.interact(drag_rect, egui::Id::new("diskoptimizer-titlebar"), Sense::click_and_drag());
         if drag_resp.drag_started() || drag_resp.dragged() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
@@ -2047,7 +2047,7 @@ impl App {
         let mut chk_tray = self.settings_mintray;
         let lang_open = self.lang_menu_open;
 
-        egui::Window::new("sdc-settings-window")
+        egui::Window::new("diskoptimizer-settings-window")
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
