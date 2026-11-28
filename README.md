@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="app.png" alt="DiskOptimizer" width="128" height="128" />
+  <img src="logo.png" alt="DiskOptimizer" width="220" height="220" />
 </p>
 
 <h1 align="center">DiskOptimizer</h1>
