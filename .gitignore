@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target
+
+# User runtime settings
+settings.txt
+
+# Binaries (kept out of the tree)
+*.exe
+*.pdb
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local verification harnesses
+/examples

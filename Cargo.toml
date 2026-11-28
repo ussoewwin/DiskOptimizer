@@ -1,0 +1,25 @@
+[package]
+name = "smartdefragclean"
+version = "1.0.0"
+edition = "2021"
+description = "Standalone disk optimization, SSD trimming and boot-time defragmentation utility"
+
+[[bin]]
+name = "SmartDefragClean"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.37"
+ico = "0.3"
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_UI_HiDpi"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+winresource = "0.1"
