@@ -4,8 +4,7 @@
 # User runtime settings
 settings.txt
 
-# Binaries (kept out of the tree)
-*.exe
+# Debug symbols
 *.pdb
 
 # Python cache
