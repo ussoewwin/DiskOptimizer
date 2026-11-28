@@ -1,10 +1,5 @@
 @echo off
-cd /d "%~dp0"
-echo Building SmartDefragClean (Rust)...
 cargo build --release
-if %ERRORLEVEL% equ 0 (
-    copy /Y "target\release\SmartDefragClean.exe" "SmartDefragClean.exe" >nul
-    echo [SUCCESS] SmartDefragClean.exe built and copied.
-) else (
-    echo [ERROR] Build failed.
-)
+if %errorlevel% neq 0 exit /b %errorlevel%
+copy /y target\release\DiskOptimizer.exe DiskOptimizer.exe >nul
+echo Built DiskOptimizer.exe successfully.

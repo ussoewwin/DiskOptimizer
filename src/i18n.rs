@@ -1,5 +1,4 @@
-// Internationalization tables - faithful port of the C# I18n class.
-// All strings and placeholder formats are identical to the original.
+// Internationalization tables for DiskOptima (6 languages).
 
 pub type Lang = usize;
 
@@ -66,7 +65,7 @@ fn thousands(n: i64) -> String {
     }
 }
 
-/// Substitute C#-style placeholders: {0}, {1}, {2}, {0:F0}, {0:F1}, {0:F2}, {0:N0}, {0:D2}
+/// Substitute indexed placeholders: {0}, {1}, {2}, {0:F0}, {0:F1}, {0:F2}, {0:N0}, {0:D2}
 pub fn fill(tpl: &str, args: &[Arg]) -> String {
     let mut out = String::new();
     let bytes: Vec<char> = tpl.chars().collect();
@@ -135,7 +134,7 @@ fn table_for(lang: Lang) -> &'static [(&'static str, &'static str)] {
 }
 
 const JA: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  ディスク デフラグ"),
     ("TabBoot", "⏱  ブートタイム デフラグ"),
     ("Ready", "準備完了"),
@@ -222,7 +221,7 @@ const JA: &[(&str, &str)] = &[
 ];
 
 const EN: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  Disk Defrag"),
     ("TabBoot", "⏱  Boot Time Defrag"),
     ("Ready", "Ready"),
@@ -309,7 +308,7 @@ const EN: &[(&str, &str)] = &[
 ];
 
 const CS: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  磁盘碎片整理"),
     ("TabBoot", "⏱  开机碎片整理"),
     ("Ready", "就绪"),
@@ -396,7 +395,7 @@ const CS: &[(&str, &str)] = &[
 ];
 
 const CT: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  磁碟重組"),
     ("TabBoot", "⏱  開機磁碟重組"),
     ("Ready", "就緒"),
@@ -483,7 +482,7 @@ const CT: &[(&str, &str)] = &[
 ];
 
 const FR: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  Défragmentation"),
     ("TabBoot", "⏱  Défrag au Démarrage"),
     ("Ready", "Prêt"),
@@ -570,7 +569,7 @@ const FR: &[(&str, &str)] = &[
 ];
 
 const ES: &[(&str, &str)] = &[
-    ("AppTitle", "Smart Defrag Clean"),
+    ("AppTitle", "DiskOptimizer"),
     ("TabDisk", "📊  Desfragmentar"),
     ("TabBoot", "⏱  Desfragmentar al Iniciar"),
     ("Ready", "Listo"),

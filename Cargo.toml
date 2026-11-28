@@ -1,11 +1,12 @@
 [package]
-name = "smartdefragclean"
+name = "diskoptimizer"
 version = "1.0.0"
 edition = "2021"
-description = "Standalone disk optimization, SSD trimming and boot-time defragmentation utility"
+description = "Open-source Windows storage optimization, SSD TRIM, and boot-time defragmentation utility"
+license = "MIT"
 
 [[bin]]
-name = "SmartDefragClean"
+name = "DiskOptimizer"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,5 +1,4 @@
-// Smart Defrag Clean - Rust port of the C# WPF application.
-// Same features, same layout, same strings, same optimization workflow.
+// DiskOptima - Open-source Windows storage optimization, SSD TRIM & boot-time defrag utility.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,26 +17,26 @@ use egui::{
 
 use i18n::{fill, lang_index, t, tf, Arg};
 
-// ---------------------------------------------------------------- colors (WPF originals)
-const C_APP_BG: Color32 = Color32::from_rgb(14, 19, 29);
-const C_TITLE_BG: Color32 = Color32::from_rgb(11, 15, 23);
-const C_NAV_BG: Color32 = Color32::from_rgb(15, 22, 34);
-const C_BORDER: Color32 = Color32::from_rgb(30, 41, 59);
-const C_BORDER2: Color32 = Color32::from_rgb(36, 48, 68);
-const C_TEXT: Color32 = Color32::from_rgb(226, 232, 240);
+// ---------------------------------------------------------------- colors (Obsidian Charcoal + Emerald Teal)
+const C_APP_BG: Color32 = Color32::from_rgb(16, 19, 24);
+const C_TITLE_BG: Color32 = Color32::from_rgb(12, 15, 19);
+const C_NAV_BG: Color32 = Color32::from_rgb(19, 23, 29);
+const C_BORDER: Color32 = Color32::from_rgb(35, 42, 52);
+const C_BORDER2: Color32 = Color32::from_rgb(44, 53, 66);
+const C_TEXT: Color32 = Color32::from_rgb(236, 242, 248);
 const C_TEXT2: Color32 = Color32::from_rgb(148, 163, 184);
 const C_TEXT3: Color32 = Color32::from_rgb(100, 116, 139);
-const C_ACCENT: Color32 = Color32::from_rgb(24, 119, 242);
-const C_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-const C_CARD_BG: Color32 = Color32::from_rgb(18, 24, 36);
-const C_CARD_BG_ON: Color32 = Color32::from_rgb(22, 29, 43);
-const C_FIELD_BG: Color32 = Color32::from_rgb(24, 34, 50);
-const C_FIELD_BORDER: Color32 = Color32::from_rgb(45, 60, 84);
-const C_BLUE_TXT: Color32 = Color32::from_rgb(2, 132, 199);
-const C_GREEN: Color32 = Color32::from_rgb(22, 163, 74);
+const C_ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
+const C_CYAN: Color32 = Color32::from_rgb(20, 184, 166);
+const C_CARD_BG: Color32 = Color32::from_rgb(24, 29, 37);
+const C_CARD_BG_ON: Color32 = Color32::from_rgb(21, 37, 36);
+const C_FIELD_BG: Color32 = Color32::from_rgb(30, 37, 47);
+const C_FIELD_BORDER: Color32 = Color32::from_rgb(52, 63, 78);
+const C_BLUE_TXT: Color32 = Color32::from_rgb(20, 184, 166);
+const C_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
 const C_PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
 const C_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-const C_PROC: Color32 = Color32::from_rgb(56, 189, 248);
+const C_PROC: Color32 = Color32::from_rgb(45, 212, 191);
 const C_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 
 const MAP_COLS: usize = 62;
@@ -898,17 +897,21 @@ impl App {
         p.rect_filled(rect, CornerRadius::ZERO, C_NAV_BG);
         p.line_segment(
             [Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.max.x, rect.max.y)],
-            Stroke::new(1.0, C_BORDER),
+            Stroke::new(1.0_f32, C_BORDER),
         );
+        // Pill-style segmented navigation (original workbench header)
         let labels = [t(self.lang, "TabDisk"), t(self.lang, "TabBoot")];
-        let mut x = rect.min.x + 20.0;
+        let mut x = rect.min.x + 22.0;
         for (i, label) in labels.iter().enumerate() {
-            let w = 190.0;
-            let r = Rect::from_min_size(Pos2::new(x, rect.min.y + 0.0), Vec2::new(w, rect.height()));
+            let w = 200.0;
+            let r = Rect::from_min_size(Pos2::new(x, rect.min.y + 7.0), Vec2::new(w, rect.height() - 14.0));
             let active = self.tab == i;
-            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 0);
-            if resp.hovered() {
-                p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgb(18, 26, 40));
+            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 8);
+            if active {
+                p.rect_filled(r, CornerRadius::same(8), C_ACCENT.linear_multiply(0.18));
+                p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, C_ACCENT), StrokeKind::Inside);
+            } else if resp.hovered() {
+                p.rect_filled(r, CornerRadius::same(8), C_CARD_BG);
             }
             p.text(
                 r.center(),
@@ -917,105 +920,132 @@ impl App {
                 FontId::proportional(if active { 12.5 } else { 12.0 }),
                 if active { C_ACCENT } else { C_TEXT2 },
             );
-            if active {
-                p.line_segment(
-                    [Pos2::new(r.min.x + 10.0, r.max.y - 1.0), Pos2::new(r.max.x - 10.0, r.max.y - 1.0)],
-                    Stroke::new(2.0, C_ACCENT),
-                );
-            }
             if resp.clicked() {
                 self.tab = i;
                 if i == 1 {
                     self.view_progress = false;
                 }
             }
-            x += w;
+            x += w + 10.0;
         }
     }
 
+    /// Original All-Drive Horizontal Workbench View (replaces 3-card carousel & circular gauges).
     fn main_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let lang = self.lang;
-        // carousel
-        let card_w = 250.0;
-        let card_h = 360.0;
-        let gap = 20.0;
-        let pages = std::cmp::max(1, (self.drives.len() + 2) / 3);
-        if self.page >= pages {
-            self.page = pages - 1;
-        }
-        let start = self.page * 3;
-        let end = std::cmp::min(start + 3, self.drives.len());
+        let pad_x = 24.0;
+        let content_w = (rect.width() - pad_x * 2.0).max(400.0);
 
-        // prev
-        let prev_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x, rect.center().y - 30.0 - 20.0),
-            Vec2::new(36.0, 60.0),
+        // Top Action & Summary Strip
+        let header_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + pad_x, rect.min.y + 8.0),
+            Vec2::new(content_w, 56.0),
         );
-        let prev_resp = self.button(ui, prev_rect, "〈", Color32::from_black_alpha(150), C_TEXT2, 16.0, 2, self.page > 0);
-        if prev_resp.clicked() && self.page > 0 {
-            self.page -= 1;
-        }
-        let next_rect = Rect::from_min_size(
-            Pos2::new(rect.max.x - 36.0, rect.center().y - 30.0 - 20.0),
-            Vec2::new(36.0, 60.0),
-        );
-        let next_resp = self.button(ui, next_rect, "〉", Color32::from_black_alpha(150), C_TEXT2, 16.0, 2, self.page + 1 < pages);
-        if next_resp.clicked() && self.page + 1 < pages {
-            self.page += 1;
+        {
+            let p = ui.painter();
+            p.rect_filled(header_rect, CornerRadius::same(10), C_CARD_BG);
+            p.rect_stroke(header_rect, CornerRadius::same(10), Stroke::new(1.0_f32, C_BORDER2), StrokeKind::Inside);
+
+            let sel_count = self.selected().len();
+            let total_count = self.drives.len();
+            let ssd_count = self.drives.iter().filter(|d| d.is_ssd).count();
+            let hdd_count = total_count.saturating_sub(ssd_count);
+            p.text(
+                Pos2::new(header_rect.min.x + 18.0, header_rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                format!("{} / {}  Selected", sel_count, total_count),
+                FontId::proportional(14.0),
+                C_TEXT,
+            );
+            p.text(
+                Pos2::new(header_rect.min.x + 18.0, header_rect.center().y + 11.0),
+                Align2::LEFT_CENTER,
+                format!("SSD: {}   •   HDD: {}", ssd_count, hdd_count),
+                FontId::proportional(11.0),
+                C_TEXT2,
+            );
         }
 
-        // cards centered
-        let n = end.saturating_sub(start);
-        let total_w = n as f32 * card_w + (n.saturating_sub(1)) as f32 * gap;
-        let cx = rect.center().x - total_w / 2.0;
-        let cy = rect.min.y + 10.0;
-        let mut card_actions: Vec<(usize, Rect)> = Vec::new();
-        for (k, di) in (start..end).enumerate() {
-            let cr = Rect::from_min_size(Pos2::new(cx + k as f32 * (card_w + gap), cy), Vec2::new(card_w, card_h));
-            self.drive_card(ui, cr, di, &mut card_actions);
-        }
-
-        // dots
-        let dots: String = (0..pages)
-            .map(|i| if i == self.page { "● " } else { "○ " })
-            .collect::<Vec<&str>>()
-            .join("");
-        ui.painter().text(
-            Pos2::new(rect.center().x, cy + card_h + 32.0),
-            Align2::CENTER_CENTER,
-            dots.trim(),
-            FontId::proportional(12.0),
-            C_TEXT3,
-        );
-
-        // main action
+        // Primary CTA button placed in top-right of summary strip
         let (label, enabled) = self.main_button_label();
-        let br = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.max.y - 32.0),
-            Vec2::new(260.0, 48.0),
+        let br = Rect::from_min_size(
+            Pos2::new(header_rect.max.x - 226.0, header_rect.center().y - 19.0),
+            Vec2::new(212.0, 38.0),
         );
-        let resp = self.button(ui, br, &label, C_ACCENT, C_WHITE, 14.0, 3, enabled);
+        let resp = self.button(ui, br, &label, C_ACCENT, Color32::from_rgb(8, 24, 18), 13.5, 8, enabled);
         if resp.clicked() && enabled {
             self.start_optimization();
         }
 
-        // card action popup (painted directly; no Area)
+        // Horizontal Storage Rows (shows up to 5 drives cleanly per page, with horizontal capacity bars)
+        let list_top = header_rect.max.y + 14.0;
+        let list_bottom = rect.max.y - 36.0;
+        let row_h = 74.0;
+        let row_gap = 10.0;
+        let per_page = (((list_bottom - list_top) / (row_h + row_gap)).floor() as usize).max(1);
+        let pages = std::cmp::max(1, (self.drives.len() + per_page - 1) / per_page);
+        if self.page >= pages {
+            self.page = pages - 1;
+        }
+        let start = self.page * per_page;
+        let end = std::cmp::min(start + per_page, self.drives.len());
+
+        let mut card_actions: Vec<(usize, Rect)> = Vec::new();
+        for (k, di) in (start..end).enumerate() {
+            let rr = Rect::from_min_size(
+                Pos2::new(rect.min.x + pad_x, list_top + k as f32 * (row_h + row_gap)),
+                Vec2::new(content_w, row_h),
+            );
+            self.drive_row(ui, rr, di, &mut card_actions);
+        }
+
+        // Clean pagination footer if more drives than fit on one screen
+        if pages > 1 {
+            let fy = rect.max.y - 18.0;
+            let prev_r = Rect::from_center_size(Pos2::new(rect.center().x - 64.0, fy), Vec2::new(34.0, 24.0));
+            let next_r = Rect::from_center_size(Pos2::new(rect.center().x + 64.0, fy), Vec2::new(34.0, 24.0));
+            if self.button(ui, prev_r, "‹", C_FIELD_BG, C_TEXT, 14.0, 6, self.page > 0).clicked() && self.page > 0 {
+                self.page -= 1;
+            }
+            ui.painter().text(
+                Pos2::new(rect.center().x, fy),
+                Align2::CENTER_CENTER,
+                format!("{} / {}", self.page + 1, pages),
+                FontId::proportional(11.5),
+                C_TEXT2,
+            );
+            if self.button(ui, next_r, "›", C_FIELD_BG, C_TEXT, 14.0, 6, self.page + 1 < pages).clicked() && self.page + 1 < pages {
+                self.page += 1;
+            }
+        }
+
+        // Action dropdown popup
         if let Some((di, pos)) = self.card_menu {
-            let rect = Rect::from_min_size(pos, Vec2::new(212.0, 100.0));
+            let pop_y = pos.y.min(rect.max.y - 108.0);
+            let mrect = Rect::from_min_size(Pos2::new(pos.x, pop_y), Vec2::new(212.0, 100.0));
             let p = ui.painter().clone();
-            p.rect_filled(rect, CornerRadius::same(2u8), Color32::from_rgb(20, 27, 40));
-            p.rect_stroke(rect, CornerRadius::same(2u8), Stroke::new(1.0, C_FIELD_BORDER), StrokeKind::Inside);
+            p.rect_filled(mrect, CornerRadius::same(6u8), Color32::from_rgb(22, 28, 36));
+            p.rect_stroke(mrect, CornerRadius::same(6u8), Stroke::new(1.0_f32, C_ACCENT), StrokeKind::Inside);
             let keys = ["MenuTrim", "MenuDefragOpt", "MenuFreeSpace"];
             let vals = ["trim", "defrag", "freespace"];
             let mut chosen: Option<&'static str> = None;
             for i in 0..3 {
-                let r = Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.min.y + 4.0 + i as f32 * 31.0), Vec2::new(rect.width() - 8.0, 29.0));
-                let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 2);
+                let r = Rect::from_min_size(
+                    Pos2::new(mrect.min.x + 4.0, mrect.min.y + 4.0 + i as f32 * 31.0),
+                    Vec2::new(mrect.width() - 8.0, 29.0),
+                );
+                let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 4);
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(2u8), C_FIELD_BG);
+                    ui.painter().rect_filled(r, CornerRadius::same(4u8), C_FIELD_BG);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                ui.painter().text(Pos2::new(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, t(lang, keys[i]), FontId::proportional(11.0), C_TEXT);
+                ui.painter().text(
+                    Pos2::new(r.min.x + 10.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    t(lang, keys[i]),
+                    FontId::proportional(11.5),
+                    C_TEXT,
+                );
                 if resp.clicked() {
                     chosen = Some(vals[i]);
                 }
@@ -1026,108 +1056,126 @@ impl App {
                 self.save_settings();
             } else if ui.ctx().input(|i| i.pointer.any_click()) {
                 if let Some(pp) = ui.ctx().pointer_latest_pos() {
-                    if !rect.contains(pp) {
+                    if !mrect.contains(pp) {
                         self.card_menu = None;
                     }
                 }
             }
         }
     }
-    fn drive_card(&mut self, ui: &mut egui::Ui, rect: Rect, di: usize, _actions: &mut Vec<(usize, Rect)>) {
+
+    /// Horizontal storage row with checkbox, SSD/HDD pill badge, horizontal capacity bar & action selector.
+    fn drive_row(&mut self, ui: &mut egui::Ui, rect: Rect, di: usize, _actions: &mut Vec<(usize, Rect)>) {
         let lang = self.lang;
         let d = self.drives[di].clone();
         let checked = d.checked;
         let p = ui.painter();
         let bg = if checked { C_CARD_BG_ON } else { C_CARD_BG };
         let br = if checked { C_ACCENT } else { C_BORDER2 };
-        p.rect_filled(rect, CornerRadius::same(6u8), bg);
+        p.rect_filled(rect, CornerRadius::same(10u8), bg);
         p.rect_stroke(
             rect,
-            CornerRadius::same(6u8),
-            Stroke::new(if checked { 2.0 } else { 1.0 }, br),
+            CornerRadius::same(10u8),
+            Stroke::new(if checked { 1.5_f32 } else { 1.0_f32 }, br),
             StrokeKind::Inside,
         );
 
-        // header: checkbox + title (registered before the card body so it wins the click)
-        let chk_rect = Rect::from_min_size(Pos2::new(rect.min.x + 14.0, rect.min.y + 16.0), Vec2::new(18.0, 18.0));
-        let chk_resp = put_button(ui, chk_rect, "", Color32::TRANSPARENT, C_TEXT, 12.0, 2);
+        // Checkbox
+        let chk_rect = Rect::from_center_size(Pos2::new(rect.min.x + 26.0, rect.center().y), Vec2::splat(18.0));
+        let chk_resp = put_button(ui, chk_rect, "", Color32::TRANSPARENT, C_TEXT, 12.0, 4);
         if chk_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let p = ui.painter();
-        p.rect_filled(chk_rect, CornerRadius::same(2u8), if checked { C_ACCENT } else { Color32::from_rgb(30, 41, 59) });
+        p.rect_filled(chk_rect, CornerRadius::same(4u8), if checked { C_ACCENT } else { C_FIELD_BG });
         p.rect_stroke(
             chk_rect,
-            CornerRadius::same(2u8),
-            Stroke::new(1.0, if chk_resp.hovered() { C_CYAN } else { C_FIELD_BORDER }),
+            CornerRadius::same(4u8),
+            Stroke::new(1.0_f32, if chk_resp.hovered() { C_CYAN } else { C_FIELD_BORDER }),
             StrokeKind::Inside,
         );
         if checked {
-            p.text(chk_rect.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(12.0), C_WHITE);
+            p.text(chk_rect.center(), Align2::CENTER_CENTER, "✓", FontId::proportional(12.0), Color32::from_rgb(8, 24, 18));
         }
 
-        let name = if d.name.is_empty() { d.fs.clone() } else { d.name.clone() };
-        let title = format!("{} ({}) {}", name, d.letter, d.fs);
+        // Media type badge (SSD / HDD)
+        let badge_rect = Rect::from_center_size(Pos2::new(rect.min.x + 70.0, rect.center().y), Vec2::new(46.0, 24.0));
+        let badge_col = if d.is_ssd { C_ACCENT } else { C_AMBER };
+        p.rect_filled(badge_rect, CornerRadius::same(6), badge_col.linear_multiply(0.18));
         p.text(
-            Pos2::new(rect.min.x + 38.0, rect.min.y + 24.0),
-            Align2::LEFT_CENTER,
-            truncate(&title, 22),
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            if d.is_ssd { "SSD" } else { "HDD" },
             FontId::proportional(11.0),
+            badge_col,
+        );
+
+        // Drive name + horizontal usage bar
+        let info_x = rect.min.x + 108.0;
+        let action_area_w = 216.0;
+        let bar_w = (rect.max.x - action_area_w - info_x - 24.0).max(160.0);
+        let name = if d.name.is_empty() { d.fs.clone() } else { d.name.clone() };
+        let title = format!("{} ({})  [{}]", name, d.letter, d.fs);
+        p.text(
+            Pos2::new(info_x, rect.min.y + 20.0),
+            Align2::LEFT_CENTER,
+            truncate(&title, 54),
+            FontId::proportional(13.0),
             C_TEXT,
         );
 
-        if chk_resp.clicked() {
-            self.drives[di].checked = !checked;
-            self.save_settings();
-        }
-
-        // card body click area (registered after the inner controls, beside them)
-        let body_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x + 2.0, rect.min.y + 42.0),
-            Pos2::new(rect.max.x - 2.0, rect.max.y - 52.0),
-        );
-        let card_resp = put_button(ui, body_rect, "", Color32::TRANSPARENT, C_TEXT, 12.0, 0);
-        if card_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        // ring
-        let ring_rect = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.min.y + 200.0),
-            Vec2::new(150.0, 150.0),
-        );
-        self.draw_ring(ui, ring_rect, d.used_percent as f32, d.is_ssd);
-
-        // capacity
+        // Capacity text right-aligned above bar
         let free_gb = d.free as f64 / (1024.0 * 1024.0 * 1024.0);
         let total_gb = d.total as f64 / (1024.0 * 1024.0 * 1024.0);
         let (unit, gb_unit) = if lang == 4 { ("To", "Go") } else { ("TB", "GB") };
         let cap = if total_gb >= 1000.0 {
-            fill(
-                t(lang, "FreeCapFormat"),
-                &[Arg::from(free_gb), Arg::from(total_gb / 1024.0), Arg::from(unit)],
-            )
+            fill(t(lang, "FreeCapFormat"), &[Arg::from(free_gb), Arg::from(total_gb / 1024.0), Arg::from(unit)])
         } else {
-            fill(
-                t(lang, "FreeCapFormat"),
-                &[Arg::from(free_gb), Arg::from(total_gb), Arg::from(gb_unit)],
-            )
+            fill(t(lang, "FreeCapFormat"), &[Arg::from(free_gb), Arg::from(total_gb), Arg::from(gb_unit)])
         };
-        ui.painter().text(
-            Pos2::new(rect.center().x, rect.max.y - 62.0),
-            Align2::CENTER_CENTER,
+        p.text(
+            Pos2::new(info_x + bar_w, rect.min.y + 20.0),
+            Align2::RIGHT_CENTER,
             cap,
             FontId::proportional(11.0),
             C_TEXT2,
         );
 
-        // action row
+        // Horizontal progress bar for disk usage
+        let bar_rect = Rect::from_min_size(Pos2::new(info_x, rect.min.y + 39.0), Vec2::new(bar_w, 8.0));
+        p.rect_filled(bar_rect, CornerRadius::same(4), C_FIELD_BG);
+        let used_frac = (d.used_percent as f32 / 100.0).clamp(0.02, 1.0);
+        let fill_col = if d.used_percent >= 90.0 { C_AMBER } else { C_ACCENT };
+        p.rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(bar_w * used_frac, 8.0)),
+            CornerRadius::same(4),
+            fill_col,
+        );
+        p.text(
+            Pos2::new(info_x, rect.min.y + 57.0),
+            Align2::LEFT_CENTER,
+            format!("{:.0}% used", d.used_percent),
+            FontId::proportional(10.0),
+            C_TEXT3,
+        );
+
+        // Row body toggle click
+        let body_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x + 44.0, rect.min.y + 4.0),
+            Pos2::new(rect.max.x - action_area_w - 8.0, rect.max.y - 4.0),
+        );
+        let body_resp = put_button(ui, body_rect, "", Color32::TRANSPARENT, C_TEXT, 12.0, 0);
+        if body_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // Right action selector button
         let act_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 14.0, rect.max.y - 46.0),
-            Vec2::new(rect.width() - 42.0, 32.0),
+            Pos2::new(rect.max.x - action_area_w, rect.center().y - 16.0),
+            Vec2::new(action_area_w - 42.0, 32.0),
         );
         let menu_rect = Rect::from_min_size(
-            Pos2::new(rect.max.x - 28.0 - 14.0, rect.max.y - 46.0),
+            Pos2::new(rect.max.x - 42.0, rect.center().y - 16.0),
             Vec2::new(28.0, 32.0),
         );
         let action_txt = match d.action.as_str() {
@@ -1135,22 +1183,19 @@ impl App {
             "freespace" => t(lang, "MenuFreeSpace"),
             _ => t(lang, "ActionTrim"),
         };
-        let resp = self.button(ui, act_rect, action_txt, C_FIELD_BG, C_TEXT, 11.0, 2, true);
-        if resp.clicked() {
-            self.card_menu = Some((di, Pos2::new(act_rect.min.x, act_rect.min.y - 6.0)));
-        }
-        let resp2 = self.button(ui, menu_rect, "▼", C_FIELD_BG, C_TEXT2, 9.0, 2, true);
-        if resp2.clicked() {
-            self.card_menu = Some((di, Pos2::new(menu_rect.min.x, menu_rect.min.y - 6.0)));
+        if self.button(ui, act_rect, action_txt, C_FIELD_BG, C_TEXT, 11.5, 6, true).clicked()
+            || self.button(ui, menu_rect, "▼", C_FIELD_BG, C_TEXT2, 9.5, 6, true).clicked()
+        {
+            self.card_menu = Some((di, Pos2::new(act_rect.min.x, act_rect.max.y + 4.0)));
         }
 
-        // clicking elsewhere on the card toggles selection (same as the original)
-        if card_resp.clicked() {
+        if chk_resp.clicked() || body_resp.clicked() {
             self.drives[di].checked = !checked;
             self.save_settings();
         }
     }
 
+    #[allow(dead_code)]
     fn draw_ring(&mut self, ui: &mut egui::Ui, rect: Rect, used: f32, is_ssd: bool) {
         let p = ui.painter();
         let c = rect.center();
@@ -2206,7 +2251,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 /// egui 0.37: only allocated widgets are hit-testable; calling `Ui::interact`
 /// without allocating the rect never receives clicks. Allocate it instead.
-/// Standard egui Button placed at an exact rect (same role as a WPF Button).
+/// Standard egui Button placed at an exact rect.
 fn put_button(ui: &mut egui::Ui, rect: Rect, text: &str, bg: Color32, fg: Color32, size: f32, radius: u8) -> egui::Response {
     let b = egui::Button::new(egui::RichText::new(text).size(size).color(fg))
         .fill(bg)
@@ -2308,7 +2353,7 @@ fn run_optimize(letter: &str, trim: bool) -> Receiver<()> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Smart Defrag Clean")
+        .with_title("DiskOptimizer")
         .with_inner_size([980.0, 670.0])
         .with_min_inner_size([900.0, 600.0])
         .with_decorations(false)
@@ -2321,7 +2366,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Smart Defrag Clean",
+        "DiskOptimizer",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )

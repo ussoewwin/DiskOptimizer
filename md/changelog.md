@@ -2,5 +2,7 @@
 
 ## Version 1.0.0
 
-- **Changed**: **the application has been rebuilt in Rust** - the former C# WPF implementation was replaced by a Rust implementation (`eframe` / `egui`, OpenGL) that ships as a single native executable with no .NET, Python, or external DLL dependencies. Features, window layout, the six-language interface (84 strings per language), and the `settings.txt` format are carried over unchanged: multi-stage TRIM / optimization with the 62 × 15 disk map and per-file detail table, boot-time defrag options with their history table, the drive-card carousel with per-drive action menus, and the settings dialog with runtime language switching. The window is per-monitor v2 DPI aware at 980 × 670 logical pixels, and drive capacity figures are refreshed on a worker thread so the main view returns immediately after finishing or stopping an optimization even when network shares are present.
-- See [Release Notes v1.0.0](https://github.com/ussoewwin/Smart-Defrag-clean/releases/tag/v1.0.0) for details.
+- **Initial Release**: Built in Rust (`eframe` / `egui`, OpenGL) as a single standalone native Windows executable (`DiskOptimizer.exe`) with zero external runtime dependencies.
+- **Original UI & Theme**: Deep Obsidian Charcoal & Emerald Teal palette, pill-style segmented navigation, all-drive horizontal workbench list with per-drive capacity bars, SSD/HDD badges, and per-drive action menus (`TRIM`, `Defrag & Optimize`, `Free Space`).
+- **Multi-stage Optimization & Live Disk Map**: 62 × 15 real-time cluster map, per-file detail table, boot-time optimization options with history table, background capacity refresh, and six-language localization (`English`, `日本語`, `简体中文`, `繁體中文`, `Français`, `Español`).
+- See [Release Notes v1.0.0](https://github.com/ussoewwin/DiskOptimizer/releases/tag/v1.0.0) for details.

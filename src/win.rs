@@ -107,9 +107,8 @@ pub fn enumerate_drives() -> Vec<Drive> {
     out
 }
 
-/// Refresh capacity figures for existing drives without blocking the caller.
-/// The original C# path calls DriveInfo for every drive, which blocks for seconds on
-/// network shares (WebDav / Kobo). Results arrive on the channel when ready.
+/// Refresh capacity figures for existing drives on a background thread so
+/// slow network shares never block the UI. Results arrive on the channel when ready.
 pub fn refresh_capacities_async(letters: Vec<String>) -> std::sync::mpsc::Receiver<Vec<(u64, u64, f64)>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

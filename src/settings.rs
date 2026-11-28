@@ -1,4 +1,4 @@
-// settings.txt persistence, identical format to the original C# implementation.
+// Plain-text key=value settings persistence next to the executable.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
