@@ -6,6 +6,8 @@ utility. Single native executable, no runtime dependencies.
 It began as a C# WPF application and has since been rewritten in Rust; this repository now contains
 only the Rust implementation.
 
+See [CHANGELOG.md](md/changelog.md) for the version history.
+
 ---
 
 ## Features
