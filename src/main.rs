@@ -44,6 +44,8 @@ const MAP_ROWS: usize = 15;
 
 /// Window icon embedded from app.ico at compile time.
 const ICON_BYTES: &[u8] = include_bytes!("../app.ico");
+/// Circular mascot logo embedded as raw 256x256 RGBA at compile time.
+const LOGO_CIRCLE_RGBA: &[u8] = include_bytes!("../logo_circle_256.rgba");
 
 fn load_window_icon() -> Option<egui::IconData> {
     let dir = ico::IconDir::read(std::io::Cursor::new(ICON_BYTES)).ok()?;
@@ -147,7 +149,8 @@ pub struct App {
     lang_menu_open: bool,
     status_text: String,
     saved_once: bool,
-    cap_rx: Option<Receiver<Vec<(u64, u64, f64)>>>
+    cap_rx: Option<Receiver<Vec<(u64, u64, f64)>>>,
+    logo_texture: egui::TextureHandle,
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -178,6 +181,10 @@ fn setup_fonts(ctx: &egui::Context) {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied([256, 256], LOGO_CIRCLE_RGBA);
+        let logo_texture =
+            cc.egui_ctx
+                .load_texture("brand_mascot", logo_img, egui::TextureOptions::LINEAR);
         let cfg = settings::load();
         let lang = cfg
             .get("Language")
@@ -240,6 +247,7 @@ impl App {
             status_text: t(lang, "Ready").to_string(),
             saved_once: false,
             cap_rx: None,
+            logo_texture,
         };
         app.reset_map(70.0, true);
         app.load_boot_rows();
@@ -828,9 +836,21 @@ impl App {
             self.menu_open_frame = self.now;
         }
 
-        // title
+        // mascot icon + title
+        let logo_rect = Rect::from_center_size(
+            Pos2::new(rect.min.x + 56.0, rect.center().y),
+            Vec2::splat(24.0),
+        );
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter()
+            .image(self.logo_texture.id(), logo_rect, uv, C_WHITE);
+        ui.painter().circle_stroke(
+            logo_rect.center(),
+            12.0,
+            Stroke::new(1.2, C_ACCENT),
+        );
         ui.painter().text(
-            Pos2::new(rect.min.x + 50.0, rect.center().y),
+            Pos2::new(rect.min.x + 76.0, rect.center().y),
             Align2::LEFT_CENTER,
             t(self.lang, "AppTitle"),
             FontId::proportional(13.0),
@@ -950,15 +970,24 @@ impl App {
             let total_count = self.drives.len();
             let ssd_count = self.drives.iter().filter(|d| d.is_ssd).count();
             let hdd_count = total_count.saturating_sub(ssd_count);
+
+            // Circular mascot emblem on the left of the summary strip
+            let badge_c = Pos2::new(header_rect.min.x + 34.0, header_rect.center().y);
+            let badge_r = Rect::from_center_size(badge_c, Vec2::splat(40.0));
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            p.circle_filled(badge_c, 22.5, C_ACCENT.linear_multiply(0.14));
+            p.image(self.logo_texture.id(), badge_r, uv, C_WHITE);
+            p.circle_stroke(badge_c, 20.5, Stroke::new(1.6, C_ACCENT));
+
             p.text(
-                Pos2::new(header_rect.min.x + 18.0, header_rect.center().y - 9.0),
+                Pos2::new(header_rect.min.x + 68.0, header_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
                 format!("{} / {}  Selected", sel_count, total_count),
                 FontId::proportional(14.0),
                 C_TEXT,
             );
             p.text(
-                Pos2::new(header_rect.min.x + 18.0, header_rect.center().y + 11.0),
+                Pos2::new(header_rect.min.x + 68.0, header_rect.center().y + 11.0),
                 Align2::LEFT_CENTER,
                 format!("SSD: {}   •   HDD: {}", ssd_count, hdd_count),
                 FontId::proportional(11.0),
@@ -1327,12 +1356,40 @@ impl App {
         // row 2: state header (56)
         let head_rect = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 38.0), Vec2::new(rect.width(), 56.0));
         let cx = head_rect.min.x + 4.0;
+        let mascot_c = Pos2::new(cx + 24.0, head_rect.center().y);
+        let mascot_r = Rect::from_center_size(mascot_c, Vec2::splat(38.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter()
+            .image(self.logo_texture.id(), mascot_r, uv, C_WHITE);
         if icon_visible {
-            let circle = Rect::from_min_size(Pos2::new(cx + 4.0, head_rect.min.y + 12.0), Vec2::new(32.0, 32.0));
-            ui.painter().circle_filled(circle.center(), 16.0, C_BLUE_TXT);
-            ui.painter().text(circle.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(18.0), C_WHITE);
+            ui.painter()
+                .circle_stroke(mascot_c, 19.5, Stroke::new(2.0, C_GREEN));
+            let chk_c = Pos2::new(mascot_c.x + 13.0, mascot_c.y + 13.0);
+            ui.painter().circle_filled(chk_c, 8.0, C_GREEN);
+            ui.painter().text(
+                chk_c,
+                Align2::CENTER_CENTER,
+                "✔",
+                FontId::proportional(10.0),
+                C_WHITE,
+            );
+        } else {
+            ui.painter().circle_stroke(
+                mascot_c,
+                19.5,
+                Stroke::new(1.5, C_BORDER2),
+            );
+            draw_arc(
+                ui.painter(),
+                mascot_c,
+                21.0,
+                self.anim_angle,
+                110.0,
+                2.4,
+                C_ACCENT,
+            );
         }
-        let text_x = cx + 4.0 + if icon_visible { 44.0 } else { 0.0 };
+        let text_x = cx + 54.0;
         ui.painter().text(
             Pos2::new(text_x, head_rect.min.y + 20.0),
             Align2::LEFT_CENTER,
