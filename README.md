@@ -41,6 +41,12 @@ The standalone executable is generated at `target\release\DiskOptimizer.exe` (or
 
 ---
 
+## Changelog
+
+See [md/changelog.md](md/changelog.md) for the full version history and release notes links.
+
+---
+
 ## License
 
 MIT License
