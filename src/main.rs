@@ -2054,52 +2054,21 @@ impl App {
 
     fn draw_boot_graphic(&self, ui: &mut egui::Ui, rect: Rect) {
         let p = ui.painter();
-        let mon_w = 180.0;
-        let mon_h = 120.0;
-        let mon_x = rect.min.x + (rect.width() - mon_w) / 2.0;
-        let mon_y = rect.min.y + 10.0;
-        p.rect_filled(Rect::from_min_size(Pos2::new(mon_x, mon_y), Vec2::new(mon_w, mon_h)), CornerRadius::same(6u8), Color32::from_rgb(15, 20, 30));
-        p.rect_stroke(
-            Rect::from_min_size(Pos2::new(mon_x, mon_y), Vec2::new(mon_w, mon_h)),
-            CornerRadius::same(6u8),
-            Stroke::new(3.0, Color32::from_rgb(35, 45, 65)),
-            StrokeKind::Inside,
-        );
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(mon_x + 8.0, mon_y + 8.0), Vec2::new(mon_w - 16.0, mon_h - 24.0)),
-            CornerRadius::ZERO,
-            Color32::from_rgb(12, 16, 25),
-        );
-        // stand
-        let stand_x = mon_x + mon_w / 2.0 - 16.0;
-        let stand_y = mon_y + mon_h;
-        p.rect_filled(Rect::from_min_size(Pos2::new(stand_x, stand_y), Vec2::new(32.0, 14.0)), CornerRadius::ZERO, Color32::from_rgb(35, 45, 65));
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(stand_x - 20.0, stand_y + 12.0), Vec2::new(72.0, 8.0)),
-            CornerRadius::same(3u8),
-            Color32::from_rgb(45, 55, 75),
-        );
-        // gauge dots
-        let cx = mon_x + mon_w / 2.0;
-        let cy = mon_y + mon_h - 20.0;
-        let mut a = 190.0;
-        while a <= 350.0 {
-            let rad = (a as f32).to_radians();
-            let lit = a >= 280.0;
-            let color = if lit { C_CYAN } else { Color32::from_rgb(100, 116, 139) };
-            let d1 = Pos2::new(cx + 36.0 * rad.cos(), cy + 36.0 * rad.sin());
-            let d2 = Pos2::new(cx + 46.0 * rad.cos(), cy + 46.0 * rad.sin());
-            p.rect_filled(Rect::from_center_size(d1, Vec2::new(3.0, 3.0)), CornerRadius::ZERO, color);
-            p.rect_filled(Rect::from_center_size(d2, Vec2::new(4.0, 4.0)), CornerRadius::ZERO, color);
-            a += 15.0;
-        }
-        // needle
-        let nrad = 310f32.to_radians();
-        p.line_segment(
-            [Pos2::new(cx, cy), Pos2::new(cx + 42.0 * nrad.cos(), cy + 42.0 * nrad.sin())],
-            Stroke::new(2.5, C_CYAN),
-        );
-        p.circle_filled(Pos2::new(cx, cy), 5.0, C_CYAN);
+        let c = rect.center();
+        let ring_col = if self.boot_enabled { C_ACCENT } else { C_BORDER2 };
+        let glow_col = if self.boot_enabled {
+            C_ACCENT.linear_multiply(0.14)
+        } else {
+            C_FIELD_BG.linear_multiply(0.5)
+        };
+        // Outer soft glow halo & accent ring
+        p.circle_filled(c, 64.0, glow_col);
+        p.circle_stroke(c, 64.0, Stroke::new(1.5, ring_col.linear_multiply(0.45)));
+        // Mascot artwork
+        let img_rect = Rect::from_center_size(c, Vec2::splat(112.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        p.image(self.logo_texture.id(), img_rect, uv, C_WHITE);
+        p.circle_stroke(c, 56.5, Stroke::new(2.2, ring_col));
     }
 
     fn cleanup_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
