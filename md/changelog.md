@@ -1,5 +1,13 @@
 # Changelog
 
+## Version 1.0.2
+
+- **Network & Virtual Drive Auto-Detection**: Automatically identifies both Win32 remote drives (`DRIVE_REMOTE`) and cloud/virtual mount filesystems outside standard local Windows filesystems (`NTFS`, `FAT32`, `FAT`, `EXFAT`, `REFS` — such as `AirLiveDrive`, `RaiDrive`, `rclone`, `WinFsp`, `Dokan`) as network drives instead of SSDs, and leaves them unchecked by default.
+- **`NET` Badge & Summary Counter**: Added a sky-blue `NET` media-type badge on network drive rows and a `NET` count in the top summary strip alongside `SSD` and `HDD`.
+- **Boot-Time Tab Mascot Emblem**: Replaced the legacy monitor-and-gauge graphic in the Boot-Time Optimization tab with the circular rabbit mascot emblem and status-aware emerald glow ring.
+- **Documentation**: Updated `README.md` to reflect the latest repository structure and features.
+- See [Release Notes v1.0.2](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/tag/v1.0.2) for details.
+
 ## Version 1.0.1
 
 - **Native System Cleanup Tab**: Added a third navigation tab (`System Cleanup`) with an asynchronous Rust cleanup engine (`src/cleanup.rs`), live size scanning, per-item checkboxes persisted to `settings.txt`, real-time execution log console, and automatic drive capacity refresh upon completion.
