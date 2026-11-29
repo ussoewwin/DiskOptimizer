@@ -8,8 +8,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
 
-/// DRIVE_FIXED from Win32 (value 3).
+/// DRIVE_FIXED (3) and DRIVE_REMOTE (4) from Win32.
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
 
 #[derive(Clone, Debug)]
 pub struct Drive {
@@ -20,9 +21,17 @@ pub struct Drive {
     pub free: u64,
     pub used_percent: f64,
     pub is_ssd: bool,
+    pub is_network: bool,
     pub checked: bool,
     pub action: String, // "trim" | "defrag" | "freespace"
     pub label: String,
+}
+
+fn is_local_filesystem(fs: &str) -> bool {
+    matches!(
+        fs.trim().to_ascii_uppercase().as_str(),
+        "NTFS" | "FAT32" | "FAT" | "EXFAT" | "REFS"
+    )
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -46,7 +55,7 @@ pub fn enumerate_drives() -> Vec<Drive> {
         let root = format!("{}:\\", letter_char);
         let wroot = wide(&root);
         let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
-        if dtype != DRIVE_FIXED {
+        if dtype != DRIVE_FIXED && dtype != DRIVE_REMOTE {
             continue;
         }
         let mut free_avail: u64 = 0;
@@ -82,24 +91,31 @@ pub fn enumerate_drives() -> Vec<Drive> {
             );
         }
 
+        let vol_str = from_wide(&vol_name);
+        let fs_str = from_wide(&fs_name);
         let used = total.saturating_sub(total_free);
         let used_percent = if total > 0 {
             used as f64 / total as f64 * 100.0
         } else {
             0.0
         };
-        // Original sets IsSSD = true unconditionally.
-        let is_ssd = true;
+        // Detect standard SMB/mapped network drives (DRIVE_REMOTE) as well as
+        // cloud/virtual network mount drivers (AirLiveDrive, RaiDrive, rclone, WinFsp, Dokan, etc.)
+        // that expose a non-local filesystem name while reporting DRIVE_FIXED.
+        let is_network = dtype == DRIVE_REMOTE
+            || (!fs_str.is_empty() && !is_local_filesystem(&fs_str));
+        let is_ssd = !is_network;
 
         out.push(Drive {
             letter: format!("{}:", letter_char),
-            name: from_wide(&vol_name),
-            fs: from_wide(&fs_name),
+            name: vol_str,
+            fs: fs_str,
             total,
             free: total_free,
             used_percent,
             is_ssd,
-            checked: true,
+            is_network,
+            checked: !is_network,
             action: if is_ssd { "trim".to_string() } else { "defrag".to_string() },
             label: String::new(),
         });

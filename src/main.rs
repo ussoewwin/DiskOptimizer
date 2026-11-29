@@ -1079,8 +1079,9 @@ impl App {
 
             let sel_count = self.selected().len();
             let total_count = self.drives.len();
-            let ssd_count = self.drives.iter().filter(|d| d.is_ssd).count();
-            let hdd_count = total_count.saturating_sub(ssd_count);
+            let net_count = self.drives.iter().filter(|d| d.is_network).count();
+            let ssd_count = self.drives.iter().filter(|d| d.is_ssd && !d.is_network).count();
+            let hdd_count = total_count.saturating_sub(ssd_count + net_count);
 
             // Circular mascot emblem on the left of the summary strip
             let badge_c = Pos2::new(header_rect.min.x + 34.0, header_rect.center().y);
@@ -1097,10 +1098,15 @@ impl App {
                 FontId::proportional(14.0),
                 C_TEXT,
             );
+            let mix_text = if net_count > 0 {
+                format!("SSD: {}   •   HDD: {}   •   NET: {}", ssd_count, hdd_count, net_count)
+            } else {
+                format!("SSD: {}   •   HDD: {}", ssd_count, hdd_count)
+            };
             p.text(
                 Pos2::new(header_rect.min.x + 68.0, header_rect.center().y + 11.0),
                 Align2::LEFT_CENTER,
-                format!("SSD: {}   •   HDD: {}", ssd_count, hdd_count),
+                mix_text,
                 FontId::proportional(11.0),
                 C_TEXT2,
             );
@@ -1238,14 +1244,20 @@ impl App {
             p.text(chk_rect.center(), Align2::CENTER_CENTER, "✓", FontId::proportional(12.0), Color32::from_rgb(8, 24, 18));
         }
 
-        // Media type badge (SSD / HDD)
+        // Media type badge (SSD / HDD / NET)
         let badge_rect = Rect::from_center_size(Pos2::new(rect.min.x + 70.0, rect.center().y), Vec2::new(46.0, 24.0));
-        let badge_col = if d.is_ssd { C_ACCENT } else { C_AMBER };
+        let (badge_txt, badge_col) = if d.is_network {
+            ("NET", Color32::from_rgb(56, 189, 248))
+        } else if d.is_ssd {
+            ("SSD", C_ACCENT)
+        } else {
+            ("HDD", C_AMBER)
+        };
         p.rect_filled(badge_rect, CornerRadius::same(6), badge_col.linear_multiply(0.18));
         p.text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
-            if d.is_ssd { "SSD" } else { "HDD" },
+            badge_txt,
             FontId::proportional(11.0),
             badge_col,
         );
