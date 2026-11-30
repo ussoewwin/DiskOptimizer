@@ -135,8 +135,8 @@ fn table_for(lang: Lang) -> &'static [(&'static str, &'static str)] {
 
 const JA: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  ディスク デフラグ"),
-    ("TabBoot", "⏱  ブートタイム デフラグ"),
+    ("TabDisk", "ディスク デフラグ"),
+    ("TabBoot", "ブートタイム デフラグ"),
     ("Ready", "準備完了"),
     ("SmartOpt", "スマート最適化 ▶"),
     ("TrimBtn", "トリミング ▶"),
@@ -239,8 +239,8 @@ const JA: &[(&str, &str)] = &[
 
 const EN: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  Disk Defrag"),
-    ("TabBoot", "⏱  Boot Time Defrag"),
+    ("TabDisk", "Disk Defrag"),
+    ("TabBoot", "Boot Time Defrag"),
     ("Ready", "Ready"),
     ("SmartOpt", "Smart Optimize ▶"),
     ("TrimBtn", "Trim ▶"),
@@ -343,8 +343,8 @@ const EN: &[(&str, &str)] = &[
 
 const CS: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  磁盘碎片整理"),
-    ("TabBoot", "⏱  开机碎片整理"),
+    ("TabDisk", "磁盘碎片整理"),
+    ("TabBoot", "开机碎片整理"),
     ("Ready", "就绪"),
     ("SmartOpt", "智能优化 ▶"),
     ("TrimBtn", "Trim ▶"),
@@ -447,8 +447,8 @@ const CS: &[(&str, &str)] = &[
 
 const CT: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  磁碟重組"),
-    ("TabBoot", "⏱  開機磁碟重組"),
+    ("TabDisk", "磁碟重組"),
+    ("TabBoot", "開機磁碟重組"),
     ("Ready", "就緒"),
     ("SmartOpt", "智慧最佳化 ▶"),
     ("TrimBtn", "Trim ▶"),
@@ -551,8 +551,8 @@ const CT: &[(&str, &str)] = &[
 
 const FR: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  Défragmentation"),
-    ("TabBoot", "⏱  Défrag au Démarrage"),
+    ("TabDisk", "Défragmentation"),
+    ("TabBoot", "Défrag au Démarrage"),
     ("Ready", "Prêt"),
     ("SmartOpt", "Optimisation Intelligente ▶"),
     ("TrimBtn", "Trim ▶"),
@@ -655,8 +655,8 @@ const FR: &[(&str, &str)] = &[
 
 const ES: &[(&str, &str)] = &[
     ("AppTitle", "DiskOptimizer"),
-    ("TabDisk", "📊  Desfragmentar"),
-    ("TabBoot", "⏱  Desfragmentar al Iniciar"),
+    ("TabDisk", "Desfragmentar"),
+    ("TabBoot", "Desfragmentar al Iniciar"),
     ("Ready", "Listo"),
     ("SmartOpt", "Optimización Inteligente ▶"),
     ("TrimBtn", "Trim ▶"),

@@ -10,10 +10,16 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
@@ -324,6 +330,12 @@ fn measure_dir(path: &Path) -> (usize, u64) {
                         continue;
                     }
                     if ft.is_dir() {
+                        // Skip NTFS junctions / reparse points to avoid escaping or infinite loops
+                        if let Ok(md) = std::fs::symlink_metadata(entry.path()) {
+                            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                                continue;
+                            }
+                        }
                         stack.push(entry.path());
                     } else if ft.is_file() {
                         files += 1;
@@ -413,18 +425,33 @@ pub fn scan_async() -> Receiver<Vec<CleanupItemStats>> {
     rx
 }
 
-fn clean_dir_contents(path: &Path) -> (usize, u64) {
-    if !path.exists() {
+fn clean_dir_contents(
+    path: &Path,
+    label: &str,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<CleanupEvent>,
+    base_prog: f32,
+    step_span: f32,
+) -> (usize, u64) {
+    if !path.exists() || cancel.load(Ordering::Relaxed) {
         return (0, 0);
     }
     let mut dirs_post: Vec<PathBuf> = Vec::new();
     let mut stack = vec![path.to_path_buf()];
     let mut deleted = 0usize;
     let mut freed = 0u64;
+    let mut last_emit = Instant::now();
+    let mut pulse = 0.05f32;
 
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for entry in rd.flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let p = entry.path();
                 if let Ok(ft) = entry.file_type() {
                     if ft.is_symlink() {
@@ -434,40 +461,73 @@ fn clean_dir_contents(path: &Path) -> (usize, u64) {
                         continue;
                     }
                     if ft.is_dir() {
+                        // Never recurse into NTFS junctions / mount points
+                        if let Ok(md) = std::fs::symlink_metadata(&p) {
+                            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                                let _ = std::fs::remove_dir(&p);
+                                continue;
+                            }
+                        }
                         dirs_post.push(p.clone());
                         stack.push(p);
                     } else if ft.is_file() {
                         let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        if let Ok(mut perms) = entry.metadata().map(|m| m.permissions()) {
-                            if perms.readonly() {
-                                perms.set_readonly(false);
-                                let _ = std::fs::set_permissions(&p, perms);
+                        let mut removed = std::fs::remove_file(&p).is_ok();
+                        if !removed {
+                            // Retry once after clearing read-only attribute only when needed
+                            if let Ok(mut perms) = std::fs::metadata(&p).map(|m| m.permissions()) {
+                                if perms.readonly() {
+                                    perms.set_readonly(false);
+                                    let _ = std::fs::set_permissions(&p, perms);
+                                    removed = std::fs::remove_file(&p).is_ok();
+                                }
                             }
                         }
-                        if std::fs::remove_file(&p).is_ok() {
+                        if removed {
                             deleted += 1;
                             freed = freed.saturating_add(sz);
                         }
                     }
+                }
+
+                if last_emit.elapsed() >= Duration::from_millis(250) {
+                    last_emit = Instant::now();
+                    pulse = (pulse + 0.06).min(0.92);
+                    let _ = tx.send(CleanupEvent::Progress(base_prog + step_span * pulse));
+                    let _ = tx.send(CleanupEvent::Log(format!(
+                        "  ... {}: {} files removed ({:.1} MB)",
+                        label,
+                        deleted,
+                        freed as f64 / (1024.0 * 1024.0)
+                    )));
                 }
             }
         }
     }
 
     // Remove empty directories deepest-first (keep root `path` itself)
-    dirs_post.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
-    for d in dirs_post {
-        let _ = std::fs::remove_dir(&d);
+    if !cancel.load(Ordering::Relaxed) {
+        dirs_post.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        for d in dirs_post {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = std::fs::remove_dir(&d);
+        }
     }
 
     (deleted, freed)
 }
 
-/// Run selected cleanup items sequentially on a background thread.
-pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEvent> {
+/// Run selected cleanup items sequentially on a background thread with live progress and cancellation.
+pub fn run_cleanup_async(
+    enabled: [bool; CLEANUP_COUNT],
+    cancel: Arc<AtomicBool>,
+) -> Receiver<CleanupEvent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let active_total = enabled.iter().filter(|&&b| b).count().max(1) as f32;
+        let step_span = 1.0 / active_total;
         let mut step_done = 0.0f32;
         let mut grand_files = 0usize;
         let mut grand_bytes = 0u64;
@@ -482,14 +542,19 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
         ];
 
         for idx in 0..4 {
-            if !enabled[idx] {
+            if !enabled[idx] || cancel.load(Ordering::Relaxed) {
                 continue;
             }
+            let base_prog = step_done / active_total;
+            let _ = tx.send(CleanupEvent::Progress((base_prog + 0.01).min(0.99)));
             let _ = tx.send(CleanupEvent::Log(format!("Cleaning {}...", labels[idx])));
             let mut del_f = 0usize;
             let mut del_b = 0u64;
             for p in dir_targets_for(idx) {
-                let (f, b) = clean_dir_contents(&p);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (f, b) = clean_dir_contents(&p, labels[idx], &cancel, &tx, base_prog, step_span);
                 del_f += f;
                 del_b = del_b.saturating_add(b);
             }
@@ -511,7 +576,7 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
         }
 
         // 4: Orphaned Windows Installer MSI/MSP
-        if enabled[4] {
+        if enabled[4] && !cancel.load(Ordering::Relaxed) {
             let _ = tx.send(CleanupEvent::Log(format!("Checking {}...", labels[4])));
             let (stats, orphans) = scan_orphaned_installers();
             let _ = tx.send(CleanupEvent::Log(format!(
@@ -523,6 +588,9 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
             let mut del_b = 0u64;
             let mut failed = 0usize;
             for (path, sz) in orphans {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Ok(mut perms) = std::fs::metadata(&path).map(|m| m.permissions()) {
                     if perms.readonly() {
                         perms.set_readonly(false);
@@ -571,7 +639,7 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
         }
 
         // 5: WinSxS DISM cleanup
-        if enabled[5] {
+        if enabled[5] && !cancel.load(Ordering::Relaxed) {
             let _ = tx.send(CleanupEvent::Log(
                 "Running DISM /Online /Cleanup-Image /StartComponentCleanup /ResetBase..."
                     .to_string(),
@@ -595,7 +663,7 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
                         let mut raw_acc: Vec<u8> = Vec::new();
                         let mut last_pct = String::new();
                         while let Ok(n) = out.read(&mut buf) {
-                            if n == 0 {
+                            if n == 0 || cancel.load(Ordering::Relaxed) {
                                 break;
                             }
                             raw_acc.extend_from_slice(&buf[..n]);
@@ -609,6 +677,9 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
                                 }
                             }
                         }
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill();
                     }
                     let status = child.wait();
                     match status {
@@ -639,6 +710,10 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
                 freed_bytes: 0,
             });
             let _ = tx.send(CleanupEvent::Progress(step_done / active_total));
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(CleanupEvent::Log("Cleanup cancelled by user.".to_string()));
         }
 
         let _ = tx.send(CleanupEvent::Finished {

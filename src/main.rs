@@ -8,7 +8,9 @@ mod settings;
 mod tray;
 mod win;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -164,6 +166,7 @@ pub struct App {
     cleanup_scanned: bool,
     cleanup_scan_rx: Option<Receiver<Vec<cleanup::CleanupItemStats>>>,
     cleanup_run_rx: Option<Receiver<cleanup::CleanupEvent>>,
+    cleanup_cancel: Arc<AtomicBool>,
     cleanup_progress: f32,
     cleanup_logs: Vec<String>,
     cleanup_summary_msg: String,
@@ -299,6 +302,7 @@ impl App {
             cleanup_scanned: false,
             cleanup_scan_rx: None,
             cleanup_run_rx: None,
+            cleanup_cancel: Arc::new(AtomicBool::new(false)),
             cleanup_progress: 0.0,
             cleanup_logs: Vec::new(),
             cleanup_summary_msg: String::new(),
@@ -2278,14 +2282,23 @@ impl App {
             self.cleanup_scan_rx = Some(cleanup::scan_async());
             self.status_text = t(lang, "BtnScanning").to_string();
         }
-        if self.button(ui, run_r, run_label, C_ACCENT, Color32::from_rgb(8, 24, 18), 12.5, 6, !busy && any_checked).clicked()
+        if running {
+            if self
+                .button(ui, run_r, t(lang, "BtnStop"), Color32::from_rgb(220, 38, 38), C_WHITE, 12.5, 6, true)
+                .clicked()
+            {
+                self.cleanup_cancel.store(true, Ordering::Relaxed);
+                self.status_text = t(lang, "BtnStop").to_string();
+            }
+        } else if self.button(ui, run_r, run_label, C_ACCENT, Color32::from_rgb(8, 24, 18), 12.5, 6, !busy && any_checked).clicked()
             && !busy
             && any_checked
         {
             self.cleanup_logs.clear();
             self.cleanup_summary_msg.clear();
             self.cleanup_progress = 0.0;
-            self.cleanup_run_rx = Some(cleanup::run_cleanup_async(self.cleanup_chk));
+            self.cleanup_cancel.store(false, Ordering::Relaxed);
+            self.cleanup_run_rx = Some(cleanup::run_cleanup_async(self.cleanup_chk, self.cleanup_cancel.clone()));
             self.status_text = t(lang, "BtnCleaning").to_string();
         }
 
