@@ -5,29 +5,170 @@
 <h1 align="center">DiskOptimizer</h1>
 
 <p align="center">
-  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, and boot-time defragmentation utility written in Rust.</strong>
+  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, boot-time defragmentation, and system cleanup utility written in Rust.</strong>
 </p>
 
 ---
 
 ## Features
 
-- **Single native executable**: Built with Rust + `eframe` / `egui` (OpenGL). No external runtime dependencies.
+- **Single native executable**: Built with Rust + `eframe` / `egui` (OpenGL). No .NET runtime, Python, or external DLLs. A `requireAdministrator` manifest requests elevation at launch so all operations run with full privileges.
+- **All-drive workbench overview**: Horizontal storage list with per-drive capacity bars, `SSD` / `HDD` / `NET` badges, and per-drive action selection (`TRIM`, `Defrag & Optimize`, `Free Space`). Network and virtual mounts are detected automatically and left unchecked by default.
 - **Multi-stage TRIM & optimization**:
   - **Stage 1 — Analysis**: Recursive filesystem enumeration and cluster map inspection.
   - **Stage 2 — Extent mapping**: Cluster LCN layout, free-space boundaries, and fragmented extents.
-  - **Stage 3 — Native Windows optimization**: `Optimize-Volume -ReTrim -SlabConsolidate` for SSDs and `-Defrag` for HDDs with a real-time 62 × 15 cluster block map and per-file detail table.
-- **All-drive workbench overview**: Horizontal storage list with per-drive capacity bars, SSD/HDD badges, and per-drive action selection (`TRIM`, `Defrag & Optimize`, `Free Space`).
-- **Boot-time optimization options**: Pagefile / hibernation, MFT, system files, registry hives, and specified files, with a history view.
+  - **Stage 3 — Native Windows optimization**: `Optimize-Volume -ReTrim -SlabConsolidate` for SSDs and `-Defrag` for HDDs, with a real-time 62 × 15 cluster block map and a per-file detail table.
+- **Boot-time optimization options**: Pagefile / hibernation, MFT, system files, registry hives, and specified files, with a history view and a status-aware mascot emblem.
+- **Native System Cleanup**: Six built-in targets with asynchronous scanning, per-item checkboxes, a live execution log, and automatic drive-capacity refresh after cleanup. No external scripts are used:
+  1. Glary Utilities bloated logs
+  2. Rust Cargo caches (`git` / `registry`, `bin` preserved)
+  3. Python package caches (`pip\cache` / `uv`)
+  4. General / AI caches (`~\.cache`, including `torch` and `huggingface`)
+  5. Orphaned Windows Installer packages — active packages are protected by a direct registry `LocalPackage` cross-check
+  6. Windows WinSxS component store via `dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase`
 - **Six-language interface**: English, Japanese (`日本語`), Simplified Chinese (`简体中文`), Traditional Chinese (`繁體中文`), French (`Français`), Spanish (`Español`), switchable at runtime from Settings.
-- **Persistent configuration**: Drive selection, per-drive action, boot-time toggles, and language are stored in `settings.txt` next to the executable.
+- **Persistent configuration**: Drive selection, per-drive action, boot-time toggles, cleanup toggles, and language are stored in `settings.txt` next to the executable.
+
+---
+
+## Screenshots
+
+### Disk tab — all-drive workbench
+
+The summary strip shows the selection count, the SSD / HDD / NET mix, and the mascot emblem. Each drive is one row with a media-type badge, name, filesystem, free and total capacity, a usage bar, and an action selector. Network and cloud mounts appear with a sky-blue `NET` badge and are unchecked by default.
+
+![Disk tab](png/01_main.png)
+
+### Boot-time optimization
+
+A master toggle, five target checkboxes, and the history table of files handled by previous runs. The mascot emblem is surrounded by an emerald glow ring when the feature is enabled.
+
+![Boot-time optimization tab](png/03_boot.png)
+
+### System Cleanup
+
+The reclaimable size and file count for the selected categories are shown at the top. **Scan** refreshes the estimate; **Run Cleanup** deletes the selected targets and streams progress and results into the execution log. The installer row shows how many active packages are protected.
+
+![System Cleanup tab](png/06_systemcleanup.png)
+
+### Optimization in progress — cluster map
+
+The drive tabs show every drive in the current run, with finished drives marked `OK`. The status line reports the stage and percentage, and the 62 × 15 cluster map repaints as analysis and TRIM advance.
+
+![Optimization progress with cluster map](png/04_progress_map.png)
+
+### Optimization in progress — per-file detail
+
+The detail view replaces the map with statistic badges for total clusters, cluster size, fragmented files and extents, MFT / system size, and free clusters, followed by the per-file table.
+
+![Optimization progress with detail table](png/05_progress_detail.png)
+
+### Settings
+
+Language selection, applied with **Apply** or **OK**, plus run-at-startup and minimize-to-tray-on-close.
+
+![Settings dialog](png/02_settings.png)
+
+---
+
+## Usage
+
+### 1. Optimize drives
+
+The **Disk** tab is the default view. Each attached drive appears as a row.
+
+- Tick the checkbox at the left of a row — or click anywhere on the row body — to include that drive. The summary strip updates to `n / total Selected`.
+- The badge shows the media class: `SSD` for local solid-state drives, `HDD` for local hard disks, and `NET` for mapped network shares and cloud / virtual mounts (`AirLiveDrive`, `RaiDrive`, `rclone`, `WinFsp`, `Dokan`, and similar). `NET` drives start unchecked so TRIM or defragmentation is never run on them by accident.
+- The bar shows used capacity; amber marks a drive at 90% or more.
+- The selector on the right sets the action for that drive: `TRIM`, `Defrag & Optimize`, or `Free Space`.
+- When more drives are attached than fit on screen, the arrow buttons at the bottom page through the list.
+
+The main button at the top right follows the selection: it reads `TRIM` when every selected drive is an SSD and `Smart Optimize` otherwise. It is disabled when no drive is selected.
+
+### 2. Follow the progress
+
+Once started, the window switches to the progress screen.
+
+- Drive tabs at the top show the drives in the run, with the active one highlighted and finished ones marked `OK`.
+- The status line reports the current stage and percentage.
+- **Map** shows the 62 × 15 cluster matrix. **Details** shows the statistic badges and the per-file table. The legend below names each cluster state, and the checkbox beside it switches the map to an accessibility-oriented palette.
+- The remaining-time estimate, overall progress bar, and the file currently being processed appear at the bottom, together with **Pause** and **Stop**.
+- Pause suspends the run and turns into Resume. Stop aborts it and returns to the disk tab. On completion, the finish line offers More Scan and Done.
+
+### 3. Boot-time optimization
+
+The **Boot Time** tab holds a master toggle with an On / Off state and five targets:
+
+- pagefile and hibernation file
+- MFT
+- system files
+- registry hives
+- specified files
+
+The settings link at the right of the card opens the Settings dialog. The history table below lists the files handled by previous runs with their size, fragment count, and result.
+
+These options are stored and displayed only; no boot-execute session is registered with Windows.
+
+### 4. System Cleanup
+
+The **System Cleanup** tab scans reclaimable space on entry and offers six independent targets. All six are enabled by default; clear the checkboxes for any category you want to keep.
+
+| Target | What is removed | Protection |
+|---|---|---|
+| Glary Utilities logs | Accumulated cleaner logs | Files in use are skipped |
+| Rust Cargo cache | `.cargo\git` and `.cargo\registry` | `.cargo\bin` is never touched |
+| Python package cache | `pip\cache` and `uv` | Locked files are skipped |
+| General / AI cache | `~\.cache`, including `torch` and `huggingface` | Locked files are skipped |
+| Orphaned installers | `.msi` / `.msp` under `C:\Windows\Installer` | Active packages are identified through the registry `LocalPackage` values and kept; the protected count is shown on the row |
+| WinSxS component store | Component-store compaction | Runs `dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase` on a background thread |
+
+**Scan** refreshes the sizes and file counts. **Run Cleanup** deletes the selected categories in order and writes every step to the execution log, including DISM progress percentages. When it finishes, the summary reports the number of files removed and the space freed, and drive capacities are refreshed automatically.
+
+### 5. Settings
+
+Open the menu with the button in the title bar and choose Settings.
+
+- **Language** — English, Japanese, Simplified Chinese, Traditional Chinese, French, Spanish. The whole interface switches as soon as you press **Apply** or **OK**.
+- **Run automatically at Windows startup**
+- **Minimize to system tray when closed**
+
+**Apply** saves without closing, **OK** saves and closes, **Cancel** discards.
+
+---
+
+## `settings.txt`
+
+Written next to the executable, one `key=value` per line. A representative file:
+
+```text
+Language=Japanese
+C:_Checked=True
+C:_Action=trim
+D:_Checked=True
+D:_Action=trim
+BootTime_Enabled=True
+BootTime_Pagefile=True
+BootTime_Mft=True
+BootTime_System=True
+BootTime_Registry=True
+BootTime_Specified=False
+Cleanup_Glary=True
+Cleanup_Cargo=True
+Cleanup_Python=True
+Cleanup_Cache=True
+Cleanup_Installer=True
+Cleanup_WinSxS=True
+```
+
+`Language` accepts `Japanese`, `English`, `ChineseSimp`, `ChineseTrad`, `French`, `Spanish`. The `<letter>:_Checked` and `<letter>:_Action` pairs are repeated for every enumerated drive; `_Action` is `trim`, `defrag`, or `freespace`. Boot-time and cleanup keys hold `True` or `False`.
 
 ---
 
 ## Requirements
 
 - Windows 10 or Windows 11 (x64)
-- Rust stable toolchain (`x86_64-pc-windows-msvc`)
+- Rust stable toolchain (`x86_64-pc-windows-msvc`) for building from source
+- Administrator privileges at launch (the application requests elevation through its manifest)
 
 ## Build
 
@@ -37,7 +178,7 @@ cd Windows-Disk-Optimizer
 cargo build --release
 ```
 
-The standalone executable is generated at `target\release\DiskOptimizer.exe` (or run `build.bat` to copy it to the repository root).
+The standalone executable is generated at `target\release\DiskOptimizer.exe`, or run `build.bat` to copy it to the repository root.
 
 ---
 
