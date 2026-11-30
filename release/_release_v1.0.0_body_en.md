@@ -16,31 +16,31 @@ DiskOptimizer 1.0.0 is the first public release: a standalone, ad-free, open-sou
 
 Every attached drive is one row: selection checkbox, media-type badge, volume label, drive letter and filesystem, free and total capacity, a usage bar with the used percentage, and a three-item action selector on the right. The summary strip counts the selection and the media mix, and carries the primary button. Arrow buttons page through the list when more drives are attached than fit on one screen.
 
-![Disk tab](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/01_main.png)
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/01_main.png" width="600" alt="Disk tab" />
 
 ### Optimization in progress — cluster map
 
 The row of drive tabs shows every drive in the current run, with an `OK` badge once a drive finishes. The status line reports the stage and percentage, and the cluster map repaints as analysis and TRIM advance.
 
-![Optimization progress with cluster map](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/04_progress_map.png)
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/04_progress_map.png" width="600" alt="Optimization progress with cluster map" />
 
 ### Optimization in progress — per-file detail
 
 The detail view replaces the map with statistic badges for total clusters, cluster size, fragmented files and extents, MFT and system size, and free clusters, followed by the per-file table: name, path, size, fragment count, starting LCN, cluster length, and state.
 
-![Optimization progress with detail table](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/05_progress_detail.png)
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/05_progress_detail.png" width="600" alt="Optimization progress with detail table" />
 
 ### Boot-time optimization
 
 A master toggle, five target checkboxes, and the history table of the files handled by previous runs.
 
-![Boot-time optimization tab](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/03_boot.png)
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/03_boot.png" width="600" alt="Boot-time optimization tab" />
 
 ### Settings
 
 Language selection, applied with **Apply** or **OK**, plus run-at-startup and minimize-to-tray-on-close.
 
-![Settings dialog](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/02_settings.png)
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.0/02_settings.png" width="600" alt="Settings dialog" />
 
 ## Installation
 
