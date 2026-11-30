@@ -1,5 +1,13 @@
 # Changelog
 
+## Version 1.0.4
+
+- **Real-Time Cleanup Progress & Live Log Streaming**: Emits deleted file counts, reclaimed MB, and incremental progress bar updates every 250 ms during large directory cleanups (such as Rust `.cargo\registry` and `~/.cache`) so the UI stays continuously responsive.
+- **System Cleanup Stop / Cancel Button**: Added an `Arc<AtomicBool>` cancellation flag and transformed the **Run Cleanup** button into a red **Stop** button while running, allowing immediate safe interruption of file deletion loops, orphaned installer removal, and running `dism.exe` processes.
+- **Faster Deletion & NTFS Reparse-Point Protection**: Eliminated duplicate per-file `metadata()` syscalls (clearing `readonly` only on permission errors) and added `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) checks in both `measure_dir` and `clean_dir_contents` to prevent recursing into NTFS junctions or mount points.
+- **Clean Navigation Tab Labels**: Removed unsupported emoji prefixes from `TabDisk` and `TabBoot` across all 6 languages to eliminate missing-glyph (`□`) rendering on standard Windows fonts.
+- See [Release Notes v1.0.4](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/tag/v1.0.4) for details.
+
 ## Version 1.0.3
 
 - **Native SSD / HDD Detection**: Implemented Win32 `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`) in `src/win.rs` to distinguish SSDs from rotational HDDs instead of assuming all local drives are SSDs.
