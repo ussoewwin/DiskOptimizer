@@ -20,7 +20,7 @@ DiskOptimizer 1.0.1 introduces a native **System Cleanup** tab built directly in
 
 The System Cleanup tab automatically scans reclaimable space on entry (and on demand via **Scan**), displays per-category file counts and sizes—including the count of protected active Windows Installer packages—and streams file deletions and DISM progress into the execution log console below.
 
-<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.1/06_systemcleanup.png" width="600" alt="System Cleanup tab" />
+<img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.1/06_systemcleanup.png" width="500" alt="System Cleanup tab" />
 
 ## Cleanup Targets & Safety Details
 

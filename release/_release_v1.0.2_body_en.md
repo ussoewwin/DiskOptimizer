@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.2/07.png" width="600" alt="DiskOptimizer v1.0.2" />
+  <img src="https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/download/v1.0.2/07.png" width="500" alt="DiskOptimizer v1.0.2" />
 </p>
 
 DiskOptimizer 1.0.2 refines drive classification for cloud and network-mounted volumes and updates the Boot-Time Optimization view to use the original rabbit mascot emblem throughout the interface.

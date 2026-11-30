@@ -37,37 +37,37 @@
 
 The summary strip shows the selection count, the SSD / HDD / NET mix, and the mascot emblem. Each drive is one row with a media-type badge, name, filesystem, free and total capacity, a usage bar, and an action selector. Network and cloud mounts appear with a sky-blue `NET` badge and are unchecked by default.
 
-<img src="png/01_main.png" width="600" alt="Disk tab" />
+<img src="png/01_main.png" width="500" alt="Disk tab" />
 
 ### Boot-time optimization
 
 A master toggle, five target checkboxes, and the history table of files handled by previous runs. The mascot emblem is surrounded by an emerald glow ring when the feature is enabled.
 
-<img src="png/03_boot.png" width="600" alt="Boot-time optimization tab" />
+<img src="png/03_boot.png" width="500" alt="Boot-time optimization tab" />
 
 ### System Cleanup
 
 The reclaimable size and file count for the selected categories are shown at the top. **Scan** refreshes the estimate; **Run Cleanup** deletes the selected targets and streams progress and results into the execution log. The installer row shows how many active packages are protected.
 
-<img src="png/06_systemcleanup.png" width="600" alt="System Cleanup tab" />
+<img src="png/06_systemcleanup.png" width="500" alt="System Cleanup tab" />
 
 ### Optimization in progress — cluster map
 
 The drive tabs show every drive in the current run, with finished drives marked `OK`. The status line reports the stage and percentage, and the 62 × 15 cluster map repaints as analysis and TRIM advance.
 
-<img src="png/04_progress_map.png" width="600" alt="Optimization progress with cluster map" />
+<img src="png/04_progress_map.png" width="500" alt="Optimization progress with cluster map" />
 
 ### Optimization in progress — per-file detail
 
 The detail view replaces the map with statistic badges for total clusters, cluster size, fragmented files and extents, MFT / system size, and free clusters, followed by the per-file table.
 
-<img src="png/05_progress_detail.png" width="600" alt="Optimization progress with detail table" />
+<img src="png/05_progress_detail.png" width="500" alt="Optimization progress with detail table" />
 
 ### Settings
 
 Language selection, applied with **Apply** or **OK**, plus run-at-startup and minimize-to-tray-on-close.
 
-<img src="png/02_settings.png" width="600" alt="Settings dialog" />
+<img src="png/02_settings.png" width="500" alt="Settings dialog" />
 
 ---
 
