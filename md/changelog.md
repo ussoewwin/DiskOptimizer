@@ -1,5 +1,17 @@
 # Changelog
 
+## Version 1.0.3
+
+- **Native SSD / HDD Detection**: Implemented Win32 `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`) in `src/win.rs` to distinguish SSDs from rotational HDDs instead of assuming all local drives are SSDs.
+- **Per-Drive Optimization Actions & Error Reporting**: Respected each drive's selected action (`TRIM`, `Defrag & Optimize`, `Free Space` via `defrag.exe /X`), decoded PowerShell / `defrag.exe` errors cleanly (including Japanese CP932/OEM), and surfaced failures in the UI status bar instead of silently ignoring them.
+- **Post-Cleanup Capacity Refresh Fix**: Fixed missing colon in `refresh_capacities_async` (`"{}:\\"`) so drive usage bars refresh reliably after System Cleanup finishes.
+- **Native Win32 System Tray & Startup Integration**: Added `src/tray.rs` (`Shell_NotifyIconW`) for true Windows notification-area tray residency when **Minimize to system tray when closed** is enabled, implemented `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registration for **Run at startup**, persisted both settings in `settings.txt`, and fixed **Cancel** to properly discard unsaved edits.
+- **Accessibility Map Palette & View Report Button**: Made the colorblind/accessibility checkbox interactive with a high-contrast Okabe-Ito cluster map palette (`ColorblindMap` persisted) and wired the completion **View Report** button to open the per-file details table.
+- **Real NTFS Extents & Locked System File Sizes**: Implemented `FSCTL_GET_RETRIEVAL_POINTERS` (`query_file_extents`) for real fragmentation counts and starting LCNs, and `FindFirstFileW` (`file_size_locked`) so kernel-locked `pagefile.sys` / `hiberfil.sys` display real byte sizes.
+- **DISM Console Encoding & All-SID Installer Protection**: Added native `MultiByteToWideChar(CP_OEMCP)` decoding for DISM progress logs on non-UTF-8 Windows locales, and expanded `Installer\UserData` scanning across all user SIDs (`S-1-5-18` and `S-1-5-21-*`) to protect per-user MSI packages.
+- **Code Cleanup**: Removed legacy naming comments, replaced deprecated `egui::Id::new` with `ui.make_persistent_id`, and eliminated all compiler warnings.
+- See [Release Notes v1.0.3](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/tag/v1.0.3) for details.
+
 ## Version 1.0.2
 
 - **Network & Virtual Drive Auto-Detection**: Automatically identifies both Win32 remote drives (`DRIVE_REMOTE`) and cloud/virtual mount filesystems outside standard local Windows filesystems (`NTFS`, `FAT32`, `FAT`, `EXFAT`, `REFS` — such as `AirLiveDrive`, `RaiDrive`, `rclone`, `WinFsp`, `Dokan`) as network drives instead of SSDs, and leaves them unchecked by default.
