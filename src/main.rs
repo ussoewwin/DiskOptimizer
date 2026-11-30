@@ -1,10 +1,11 @@
-// DiskOptima - Open-source Windows storage optimization, SSD TRIM & boot-time defrag utility.
+// DiskOptimizer - Open-source Windows storage optimization, SSD TRIM, boot-time & system cleanup utility.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cleanup;
 mod i18n;
 mod settings;
+mod tray;
 mod win;
 
 use std::sync::mpsc::{channel, Receiver};
@@ -109,9 +110,11 @@ struct Prog {
     paused: bool,
     cancelled: bool,
     completed: bool,
-    rx: Option<Receiver<()>>,
+    rx: Option<Receiver<Result<(), String>>>,
     last: f64,
+    action_key: String,
     action_name: String,
+    last_error: Option<String>,
     show_detail: bool,
     processing: bool,
     icon_visible: bool,
@@ -120,7 +123,7 @@ struct Prog {
 #[derive(Clone)]
 struct BootRow {
     data: String,
-    size: &'static str,
+    size: String,
     frag: String,
     op: String,
 }
@@ -145,8 +148,12 @@ pub struct App {
     card_menu: Option<(usize, Pos2)>,
     settings_open: bool,
     settings_lang: usize,
+    autostart: bool,
+    mintray: bool,
     settings_autostart: bool,
     settings_mintray: bool,
+    colorblind_map: bool,
+    tray: Option<tray::TrayController>,
     lang_menu_open: bool,
     status_text: String,
     saved_once: bool,
@@ -244,6 +251,18 @@ impl App {
                 cleanup_chk[i] = v.eq_ignore_ascii_case("true");
             }
         }
+        let settings_autostart = cfg
+            .get("AutoStart")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let settings_mintray = cfg
+            .get("MinimizeOnClose")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let colorblind_map = cfg
+            .get("ColorblindMap")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let mut app = App {
             lang,
             tab: 0,
@@ -264,8 +283,12 @@ impl App {
             card_menu: None,
             settings_open: false,
             settings_lang: lang,
-            settings_autostart: false,
-            settings_mintray: true,
+            autostart: settings_autostart,
+            mintray: settings_mintray,
+            settings_autostart,
+            settings_mintray,
+            colorblind_map,
+            tray: None,
             lang_menu_open: false,
             status_text: t(lang, "Ready").to_string(),
             saved_once: false,
@@ -287,14 +310,34 @@ impl App {
 
     fn load_boot_rows(&mut self) {
         let lang = self.lang;
-        let zero = t(lang, "HistFragZero").to_string();
         let opt = t(lang, "HistOptimized").to_string();
+        let fmt_file = |path: &str, fallback_size: &str| -> (String, String) {
+            let sz = match win::file_size_locked(path) {
+                Some(b) => {
+                    if b >= 1024 * 1024 * 1024 {
+                        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+                    } else {
+                        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+                    }
+                }
+                None => fallback_size.to_string(),
+            };
+            let frag = match win::query_file_extents(path) {
+                Some((ext, _)) if ext > 1 => format!("{}", ext),
+                _ => t(lang, "HistFragZero").to_string(),
+            };
+            (sz, frag)
+        };
+        let (pf_sz, pf_fr) = fmt_file("C:\\pagefile.sys", "N/A");
+        let (hf_sz, hf_fr) = fmt_file("C:\\hiberfil.sys", "N/A");
+        let (sys_sz, sys_fr) = fmt_file("C:\\Windows\\System32\\config\\SYSTEM", "N/A");
+        let (sw_sz, sw_fr) = fmt_file("C:\\Windows\\System32\\config\\SOFTWARE", "N/A");
         self.boot_rows = vec![
-            BootRow { data: "C:\\pagefile.sys".into(), size: "16.00 GB", frag: zero.clone(), op: opt.clone() },
-            BootRow { data: "C:\\hiberfil.sys".into(), size: "12.78 GB", frag: zero.clone(), op: opt.clone() },
-            BootRow { data: "C:\\$MFT".into(), size: "512.00 MB", frag: zero.clone(), op: opt.clone() },
-            BootRow { data: "C:\\Windows\\System32\\config\\SYSTEM".into(), size: "64.00 MB", frag: zero.clone(), op: opt.clone() },
-            BootRow { data: "C:\\Windows\\System32\\config\\SOFTWARE".into(), size: "128.00 MB", frag: zero, op: opt },
+            BootRow { data: "C:\\pagefile.sys".into(), size: pf_sz, frag: pf_fr, op: opt.clone() },
+            BootRow { data: "C:\\hiberfil.sys".into(), size: hf_sz, frag: hf_fr, op: opt.clone() },
+            BootRow { data: "C:\\$MFT".into(), size: "NTFS".into(), frag: t(lang, "HistFragZero").to_string(), op: opt.clone() },
+            BootRow { data: "C:\\Windows\\System32\\config\\SYSTEM".into(), size: sys_sz, frag: sys_fr, op: opt.clone() },
+            BootRow { data: "C:\\Windows\\System32\\config\\SOFTWARE".into(), size: sw_sz, frag: sw_fr, op: opt },
         ];
     }
 
@@ -360,6 +403,18 @@ impl App {
         for (i, k) in cleanup_keys.iter().enumerate() {
             lines.push(format!("{}={}", k, if self.cleanup_chk[i] { "True" } else { "False" }));
         }
+        lines.push(format!(
+            "AutoStart={}",
+            if self.autostart { "True" } else { "False" }
+        ));
+        lines.push(format!(
+            "MinimizeOnClose={}",
+            if self.mintray { "True" } else { "False" }
+        ));
+        lines.push(format!(
+            "ColorblindMap={}",
+            if self.colorblind_map { "True" } else { "False" }
+        ));
         settings::save(&lines);
         self.saved_once = true;
     }
@@ -406,7 +461,9 @@ impl App {
             completed: false,
             rx: None,
             last: self.now,
+            action_key: String::new(),
             action_name: String::new(),
+            last_error: None,
             show_detail: false,
             processing: false,
             icon_visible: false,
@@ -465,33 +522,41 @@ impl App {
         });
 
         let pf = format!("{}\\pagefile.sys", letter2);
-        if let Ok(md) = std::fs::metadata(&pf) {
+        if let Some(sz) = win::file_size_locked(&pf) {
+            let (frags, lcn) = win::query_file_extents(&pf).unwrap_or((1, 0));
+            let is_frg = frags > 1;
             details.push(DetailRow {
                 name: "pagefile.sys".into(),
                 path: pf,
-                size: format!("{:.2} GB", md.len() as f64 / (1024.0 * 1024.0 * 1024.0)),
-                frags: if is_ssd { "2".into() } else { "14".into() },
-                lcn: "0x00320000".into(),
-                clusters: fmt_n0(md.len() as i64 / cluster_size as i64),
-                status: t(lang, "StatusFragmented").to_string(),
-                color: C_AMBER,
+                size: format!("{:.2} GB", sz as f64 / (1024.0 * 1024.0 * 1024.0)),
+                frags: frags.to_string(),
+                lcn: if lcn > 0 { format!("0x{:08X}", lcn) } else { "System".into() },
+                clusters: fmt_n0(sz as i64 / cluster_size as i64),
+                status: if is_frg {
+                    t(lang, "StatusFragmented").to_string()
+                } else {
+                    t(lang, "StatusSystem").to_string()
+                },
+                color: if is_frg { C_AMBER } else { C_PURPLE },
             });
         }
         let hf = format!("{}\\hiberfil.sys", letter2);
-        if let Ok(md) = std::fs::metadata(&hf) {
+        if let Some(sz) = win::file_size_locked(&hf) {
+            let (frags, lcn) = win::query_file_extents(&hf).unwrap_or((1, 0));
+            let is_frg = frags > 1;
             details.push(DetailRow {
                 name: "hiberfil.sys".into(),
                 path: hf,
-                size: format!("{:.2} GB", md.len() as f64 / (1024.0 * 1024.0 * 1024.0)),
-                frags: if is_ssd { "1".into() } else { "6".into() },
-                lcn: "0x00640000".into(),
-                clusters: fmt_n0(md.len() as i64 / cluster_size as i64),
-                status: if is_ssd {
-                    t(lang, "StatusOptimized").to_string()
-                } else {
+                size: format!("{:.2} GB", sz as f64 / (1024.0 * 1024.0 * 1024.0)),
+                frags: frags.to_string(),
+                lcn: if lcn > 0 { format!("0x{:08X}", lcn) } else { "System".into() },
+                clusters: fmt_n0(sz as i64 / cluster_size as i64),
+                status: if is_frg {
                     t(lang, "StatusFragmented").to_string()
+                } else {
+                    t(lang, "StatusSystem").to_string()
                 },
-                color: if is_ssd { C_GREEN } else { C_AMBER },
+                color: if is_frg { C_AMBER } else { C_PURPLE },
             });
         }
         let frag_count = details
@@ -516,11 +581,8 @@ impl App {
         p.phase = Phase::Scan;
         p.last = self.now;
         p.state_text = tf(lang, "StateScanning", &[Arg::from(letter2.clone())]);
-        p.action_name = if action == "trim" || is_ssd {
-            t(lang, "ActionTrim").to_string()
-        } else {
-            t(lang, "ActionDefrag").to_string()
-        };
+        p.action_key = action.clone();
+        p.action_name = action_label(lang, &action).to_string();
     }
 
     fn tick(&mut self) {
@@ -665,10 +727,12 @@ impl App {
                             .unwrap_or_default();
                         let fsize = std::fs::metadata(&cur_file).map(|m| m.len()).unwrap_or(0);
                         if fsize > 0 && !fname.is_empty() {
-                            let frags: i64 = if (i / 30) % 2 == 1 { ((i % 19) + 2) as i64 } else { 1 };
+                            let (frags_u64, real_lcn) =
+                                win::query_file_extents(&cur_file).unwrap_or((1, 0));
+                            let frags = frags_u64 as i64;
                             let is_frg = frags > 1;
                             let f_clusters = std::cmp::max(1, fsize as i64 / p.cluster_size as i64);
-                            let start_lcn = (pct * (p.total_clusters as f64 * 0.75)) as i64 + (i as i64 * 256);
+                            let start_lcn = real_lcn;
                             let size_str = if fsize >= 1024 * 1024 * 1024 {
                                 format!("{:.2} GB", fsize as f64 / (1024.0 * 1024.0 * 1024.0))
                             } else if fsize >= 1024 * 1024 {
@@ -718,7 +782,7 @@ impl App {
                             "StateExecuting",
                             &[Arg::from(d_letter.clone()), Arg::from(p.action_name.clone())],
                         );
-                        p.rx = Some(run_optimize(&d_letter, p.action_name == t(lang, "ActionTrim")));
+                        p.rx = Some(run_optimize(&d_letter, &p.action_key));
                         return;
                     }
                     let drive_pct = 25.0 + (step as f64 / 25.0) * 15.0;
@@ -773,13 +837,20 @@ impl App {
                     p.processing = true;
                 }
                 Phase::ExecWait => {
-                    let done = match &p.rx {
-                        Some(rx) => rx.try_recv().is_ok(),
-                        None => true,
+                    let recv = match &p.rx {
+                        Some(rx) => match rx.try_recv() {
+                            Ok(res) => Some(res),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Ok(())),
+                        },
+                        None => Some(Ok(())),
                     };
-                    if done {
+                    if let Some(res) = recv {
                         p.rx = None;
                         p.phase = Phase::Done;
+                        if let Err(err_msg) = res {
+                            p.last_error = Some(format!("{} ({}): {}", d_letter, p.action_name, err_msg));
+                        }
                         map_set_processing(&mut self.map, &mut self.sweep, 100.0, false);
                         p.state_text = tf(
                             lang,
@@ -823,18 +894,20 @@ impl App {
                 let d = &self.drives[last_idx];
                 (d.letter.clone(), d.is_ssd, d.action.clone())
             };
-            let action_name = if action == "trim" || is_ssd {
-                t(lang, "ActionTrim").to_string()
-            } else {
-                t(lang, "ActionDefrag").to_string()
-            };
+            let action_name = action_label(lang, &action).to_string();
             self.set_all_optimized();
-            let kind = if is_ssd { "SSD" } else { "Drive" };
+            let kind = if is_ssd { "SSD" } else { "HDD" };
             let p = self.prog.as_mut().unwrap();
             p.completed = true;
             p.icon_visible = true;
             p.state_text = tf(lang, "StateDone", &[Arg::from(letter), Arg::from(action_name.clone())]);
-            p.sub_text = tf(lang, "SubDone", &[Arg::from(kind), Arg::from(action_name)]);
+            if let Some(err) = &p.last_error {
+                p.sub_text = format!("⚠ {}", err);
+                self.status_text = p.sub_text.clone();
+            } else {
+                p.sub_text = tf(lang, "SubDone", &[Arg::from(kind), Arg::from(action_name)]);
+                self.status_text = p.state_text.clone();
+            }
             p.sub_visible = true;
             p.overall = 100.0;
         }
@@ -921,7 +994,7 @@ impl App {
             Pos2::new(rect.min.x + 44.0, rect.min.y),
             Pos2::new(rect.max.x - 3.0 * 46.0 - 4.0, rect.max.y),
         );
-        let drag_resp = ui.interact(drag_rect, egui::Id::new("diskoptimizer-titlebar"), Sense::click_and_drag());
+        let drag_resp = ui.interact(drag_rect, ui.make_persistent_id("diskoptimizer-titlebar"), Sense::click_and_drag());
         if drag_resp.drag_started() || drag_resp.dragged() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
@@ -1004,7 +1077,18 @@ impl App {
 
         if close_resp.clicked() {
             self.save_settings();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.mintray {
+                if self.tray.is_none() {
+                    self.tray = tray::TrayController::spawn();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                if let Some(t) = self.tray.as_mut() {
+                    t.close();
+                }
+                self.tray = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if min_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1612,13 +1696,14 @@ impl App {
             C_TEXT2,
         );
         lx += t(lang, "MapColor").chars().count() as f32 * 6.2 + 6.0;
+        let palette = map_palette(self.colorblind_map);
         let items: [(Color32, &'static str); 6] = [
-            (Color32::from_rgb(30, 41, 59), "LegendFree"),
-            (C_AMBER, "LegendFrag"),
-            (C_PURPLE, "LegendMft"),
-            (C_GREEN, "LegendOpt"),
-            (C_BLUE_TXT, "LegendNorm"),
-            (C_PROC, "LegendProc"),
+            (palette[0], "LegendFree"),
+            (palette[4], "LegendFrag"),
+            (palette[3], "LegendMft"),
+            (palette[2], "LegendOpt"),
+            (palette[1], "LegendNorm"),
+            (palette[5], "LegendProc"),
         ];
         for (color, key) in items.iter() {
             let label = t(lang, *key);
@@ -1634,17 +1719,44 @@ impl App {
             );
             lx = sw.max.x + 4.0 + label.chars().count() as f32 * 6.0 + 12.0;
         }
-        // barrier checkbox
-        let barrier_rect = Rect::from_min_size(Pos2::new(lx + 4.0, legend_rect.center().y - 8.0), Vec2::new(14.0, 14.0));
-        ui.painter().rect_filled(barrier_rect, CornerRadius::same(2u8), Color32::from_rgb(30, 41, 59));
+        // barrier-free (accessibility palette) interactive checkbox
+        let barrier_lbl = t(lang, "BarrierFree");
+        let barrier_w = 24.0 + barrier_lbl.chars().count() as f32 * 7.5;
+        let barrier_hit = Rect::from_min_size(
+            Pos2::new(lx + 4.0, legend_rect.center().y - 11.0),
+            Vec2::new(barrier_w, 22.0),
+        );
+        let barrier_resp = put_button(ui, barrier_hit, "", Color32::TRANSPARENT, C_TEXT2, 11.0, 3);
+        if barrier_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let barrier_rect = Rect::from_min_size(Pos2::new(lx + 4.0, legend_rect.center().y - 7.0), Vec2::new(14.0, 14.0));
+        ui.painter().rect_filled(
+            barrier_rect,
+            CornerRadius::same(2u8),
+            if self.colorblind_map { C_ACCENT } else { Color32::from_rgb(30, 41, 59) },
+        );
         ui.painter().rect_stroke(barrier_rect, CornerRadius::same(2u8), Stroke::new(1.0, C_FIELD_BORDER), StrokeKind::Inside);
+        if self.colorblind_map {
+            ui.painter().text(
+                barrier_rect.center(),
+                Align2::CENTER_CENTER,
+                "✓",
+                FontId::proportional(10.0),
+                Color32::from_rgb(8, 24, 18),
+            );
+        }
         ui.painter().text(
             Pos2::new(barrier_rect.max.x + 6.0, legend_rect.center().y),
             Align2::LEFT_CENTER,
-            t(lang, "BarrierFree"),
+            barrier_lbl,
             FontId::proportional(11.0),
-            C_TEXT2,
+            if self.colorblind_map { C_TEXT } else { C_TEXT2 },
         );
+        if barrier_resp.clicked() {
+            self.colorblind_map = !self.colorblind_map;
+            self.save_settings();
+        }
 
         // map/detail switch (right)
         let map_tab = t(lang, "MapTab");
@@ -1767,31 +1879,41 @@ impl App {
                 FontId::proportional(12.0),
                 C_AMBER,
             );
+            let report_lbl = t(lang, "ViewReport");
+            let report_w = (report_lbl.chars().count() as f32 * 7.5 + 16.0).max(90.0);
+            let report_rect = Rect::from_min_size(
+                Pos2::new(bottom_rect.max.x - report_w - 4.0, bottom_rect.min.y + 26.0),
+                Vec2::new(report_w, 22.0),
+            );
+            let report_resp = put_button(ui, report_rect, "", Color32::TRANSPARENT, C_CYAN, 11.0, 4);
+            if report_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             ui.painter().text(
                 Pos2::new(bottom_rect.max.x - 8.0, bottom_rect.min.y + 36.0),
                 Align2::RIGHT_CENTER,
-                t(lang, "ViewReport"),
+                report_lbl,
                 FontId::proportional(11.0),
-                C_CYAN,
+                if report_resp.hovered() { C_WHITE } else { C_CYAN },
             );
+            if report_resp.clicked() {
+                if let Some(p) = self.prog.as_mut() {
+                    p.show_detail = true;
+                }
+            }
         }
     }
 
     fn draw_disk_map(&self, ui: &mut egui::Ui, rect: Rect) {
         let p = ui.painter();
+        let palette = map_palette(self.colorblind_map);
         p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(11, 15, 23));
         let cell_w = rect.width() / MAP_COLS as f32;
         let cell_h = rect.height() / MAP_ROWS as f32;
         for r in 0..MAP_ROWS {
             for c in 0..MAP_COLS {
-                let color = match self.map[r][c] {
-                    3 => C_PURPLE,
-                    4 => C_AMBER,
-                    2 => C_GREEN,
-                    1 => C_BLUE_TXT,
-                    5 => C_PROC,
-                    _ => Color32::from_rgb(30, 41, 59),
-                };
+                let idx = (self.map[r][c] as usize).min(5);
+                let color = palette[idx];
                 let cell = Rect::from_min_size(
                     Pos2::new(rect.min.x + c as f32 * cell_w + 1.0, rect.min.y + r as f32 * cell_h + 1.0),
                     Vec2::new((cell_w - 2.0).max(1.0), (cell_h - 2.0).max(1.0)),
@@ -1960,6 +2082,8 @@ impl App {
         if link_resp.clicked() {
             self.settings_open = true;
             self.settings_lang = self.lang;
+            self.settings_autostart = self.autostart;
+            self.settings_mintray = self.mintray;
         }
 
         // graphic (monitor + gauge)
@@ -2049,7 +2173,7 @@ impl App {
                 let bg = if ri % 2 == 0 { Color32::from_rgb(18, 24, 36) } else { Color32::from_rgb(15, 21, 32) };
                 ui.painter().rect_filled(rr, CornerRadius::ZERO, if resp.hovered() { Color32::from_rgb(24, 34, 50) } else { bg });
                 let mut cx = rr.min.x + 8.0;
-                let vals = [row.data.as_str(), row.size, row.frag.as_str(), row.op.as_str()];
+                let vals = [row.data.as_str(), row.size.as_str(), row.frag.as_str(), row.op.as_str()];
                 for (i, v) in vals.iter().enumerate() {
                     ui.painter().text(
                         Pos2::new(cx, rr.center().y),
@@ -2368,11 +2492,17 @@ impl App {
         if a.clicked() {
             self.settings_open = true;
             self.settings_lang = self.lang;
+            self.settings_autostart = self.autostart;
+            self.settings_mintray = self.mintray;
             self.menu_open = false;
             return;
         }
         if b.clicked() {
             self.save_settings();
+            if let Some(t) = self.tray.as_mut() {
+                t.close();
+            }
+            self.tray = None;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             self.menu_open = false;
             return;
@@ -2519,13 +2649,19 @@ impl App {
         }
         if apply {
             self.lang = self.settings_lang;
+            self.autostart = self.settings_autostart;
+            self.mintray = self.settings_mintray;
             self.status_text = t(self.lang, "Ready").to_string();
             self.load_boot_rows();
+            apply_windows_autostart(self.autostart);
             self.save_settings();
         }
         if close {
             self.settings_open = false;
             self.lang_menu_open = false;
+            self.settings_lang = self.lang;
+            self.settings_autostart = self.autostart;
+            self.settings_mintray = self.mintray;
         }
     }
 }
@@ -2533,6 +2669,31 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(tr) = self.tray.as_ref() {
+            let mut tray_cmd = None;
+            while let Ok(cmd) = tr.rx.try_recv() {
+                tray_cmd = Some(cmd);
+            }
+            if let Some(cmd) = tray_cmd {
+                match cmd {
+                    tray::TrayCommand::Restore => {
+                        if let Some(mut old) = self.tray.take() {
+                            old.close();
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    tray::TrayCommand::Exit => {
+                        if let Some(mut old) = self.tray.take() {
+                            old.close();
+                        }
+                        self.save_settings();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
         self.now = ctx.input(|i| i.time);
         self.anim_angle = (self.anim_angle + 4.0) % 360.0;
         ctx.request_repaint_after(Duration::from_millis(25));
@@ -2689,21 +2850,136 @@ fn draw_vgrad_circle(p: &egui::Painter, c: Pos2, r: f32, top: Color32, bottom: C
     p.add(egui::Shape::mesh(mesh));
 }
 
-fn run_optimize(letter: &str, trim: bool) -> Receiver<()> {
+fn map_palette(colorblind: bool) -> [Color32; 6] {
+    if colorblind {
+        // High-contrast Okabe-Ito colorblind-safe palette:
+        // [0: Free, 1: Normal, 2: Optimized, 3: MFT/System, 4: Fragmented, 5: Processing]
+        [
+            Color32::from_rgb(30, 41, 59),
+            Color32::from_rgb(0, 114, 178),
+            Color32::from_rgb(86, 180, 233),
+            Color32::from_rgb(204, 121, 167),
+            Color32::from_rgb(230, 159, 0),
+            Color32::from_rgb(240, 228, 66),
+        ]
+    } else {
+        [
+            Color32::from_rgb(30, 41, 59),
+            C_BLUE_TXT,
+            C_GREEN,
+            C_PURPLE,
+            C_AMBER,
+            C_PROC,
+        ]
+    }
+}
+
+fn apply_windows_autostart(enable: bool) {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let val_name = wide("DiskOptimizer");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let st = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if st != ERROR_SUCCESS {
+        return;
+    }
+    if enable {
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\"", exe.to_string_lossy());
+            let wcmd = wide(&cmd);
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wcmd.as_ptr() as *const u8,
+                    (wcmd.len() * 2) as u32,
+                );
+            }
+        }
+    } else {
+        unsafe {
+            RegDeleteValueW(hkey, val_name.as_ptr());
+        }
+    }
+    unsafe {
+        RegCloseKey(hkey);
+    }
+}
+
+fn action_label(lang: usize, action: &str) -> &'static str {
+    match action {
+        "defrag" => t(lang, "ActionDefrag"),
+        "freespace" => t(lang, "MenuFreeSpace"),
+        _ => t(lang, "ActionTrim"),
+    }
+}
+
+fn run_optimize(letter: &str, action_key: &str) -> Receiver<Result<(), String>> {
     let (tx, rx) = channel();
     let letter = letter.trim_end_matches(':').to_string();
+    let action = action_key.to_string();
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
-        let cmd = if trim {
-            format!("Optimize-Volume -DriveLetter {} -ReTrim -SlabConsolidate -Verbose", letter)
+        let result = if action == "freespace" {
+            let vol = format!("{}:", letter);
+            match std::process::Command::new("defrag.exe")
+                .args([&vol, "/X"])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!("defrag /X exited with {:?}", out.status.code())),
+                Err(e) => Err(format!("defrag.exe error: {}", e)),
+            }
         } else {
-            format!("Optimize-Volume -DriveLetter {} -Defrag -Verbose", letter)
+            let cmd = if action == "defrag" {
+                format!(
+                    "Optimize-Volume -DriveLetter {} -Defrag -Verbose -ErrorAction Stop",
+                    letter
+                )
+            } else {
+                format!(
+                    "Optimize-Volume -DriveLetter {} -ReTrim -Verbose -ErrorAction Stop",
+                    letter
+                )
+            };
+            match std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => {
+                    let err = cleanup::decode_console_bytes(&out.stderr).trim().to_string();
+                    if err.is_empty() {
+                        Err(format!("Optimize-Volume exited with {:?}", out.status.code()))
+                    } else {
+                        Err(err.lines().next().unwrap_or("Optimize-Volume failed").to_string())
+                    }
+                }
+                Err(e) => Err(format!("powershell.exe error: {}", e)),
+            }
         };
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output();
-        let _ = tx.send(());
+        let _ = tx.send(result);
     });
     rx
 }

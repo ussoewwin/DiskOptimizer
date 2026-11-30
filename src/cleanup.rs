@@ -96,30 +96,26 @@ fn reg_query_string(hkey: HKEY, value_name: &str) -> Option<String> {
     }
 }
 
-/// Fast direct registry scan of active Windows Installer LocalPackage paths (~0.1s).
+/// Fast direct registry scan of ALL active Windows Installer LocalPackage paths
+/// across every user SID under Installer\UserData (machine S-1-5-18 + all per-user S-1-5-21-*).
 pub fn get_registered_installer_packages() -> HashSet<String> {
     let mut registered = HashSet::new();
-    let root_paths = [
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products",
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Patches",
-    ];
     let access = KEY_READ | KEY_WOW64_64KEY;
+    let user_data_root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
 
-    for root_sub in root_paths {
-        let wroot = wide(root_sub);
-        let mut hroot: HKEY = std::ptr::null_mut();
-        let st = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wroot.as_ptr(), 0, access, &mut hroot) };
-        if st != ERROR_SUCCESS {
-            continue;
-        }
-
+    let mut sids: Vec<String> = Vec::new();
+    let w_ud = wide(user_data_root);
+    let mut h_ud: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w_ud.as_ptr(), 0, access, &mut h_ud) }
+        == ERROR_SUCCESS
+    {
         let mut idx: u32 = 0;
         loop {
             let mut name_buf = [0u16; 256];
             let mut name_len = name_buf.len() as u32;
             let st = unsafe {
                 RegEnumKeyExW(
-                    hroot,
+                    h_ud,
                     idx,
                     name_buf.as_mut_ptr(),
                     &mut name_len,
@@ -133,48 +129,142 @@ pub fn get_registered_installer_packages() -> HashSet<String> {
                 break;
             }
             idx += 1;
-
-            let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
+            let sid = OsString::from_wide(&name_buf[..name_len as usize])
                 .to_string_lossy()
                 .to_string();
-
-            // 1. Products\*\InstallProperties -> LocalPackage
-            let prop_sub = format!(r"{}\{}\InstallProperties", root_sub, sub_name);
-            let wprop = wide(&prop_sub);
-            let mut hprop: HKEY = std::ptr::null_mut();
-            if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wprop.as_ptr(), 0, access, &mut hprop) }
-                == ERROR_SUCCESS
-            {
-                if let Some(val) = reg_query_string(hprop, "LocalPackage") {
-                    registered.insert(normalize_win_path(&val));
-                }
-                unsafe {
-                    RegCloseKey(hprop);
-                }
-            }
-
-            // 2. Patches\* -> LocalPackage
-            let patch_sub = format!(r"{}\{}", root_sub, sub_name);
-            let wpatch = wide(&patch_sub);
-            let mut hpatch: HKEY = std::ptr::null_mut();
-            if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wpatch.as_ptr(), 0, access, &mut hpatch) }
-                == ERROR_SUCCESS
-            {
-                if let Some(val) = reg_query_string(hpatch, "LocalPackage") {
-                    registered.insert(normalize_win_path(&val));
-                }
-                unsafe {
-                    RegCloseKey(hpatch);
-                }
+            if !sid.is_empty() {
+                sids.push(sid);
             }
         }
-
         unsafe {
-            RegCloseKey(hroot);
+            RegCloseKey(h_ud);
+        }
+    }
+    if sids.is_empty() {
+        sids.push("S-1-5-18".to_string());
+    }
+
+    for sid in sids {
+        let root_paths = [
+            format!(r"{}\{}\Products", user_data_root, sid),
+            format!(r"{}\{}\Patches", user_data_root, sid),
+        ];
+
+        for root_sub in root_paths {
+            let wroot = wide(&root_sub);
+            let mut hroot: HKEY = std::ptr::null_mut();
+            let st =
+                unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wroot.as_ptr(), 0, access, &mut hroot) };
+            if st != ERROR_SUCCESS {
+                continue;
+            }
+
+            let mut idx: u32 = 0;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let st = unsafe {
+                    RegEnumKeyExW(
+                        hroot,
+                        idx,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if st != ERROR_SUCCESS {
+                    break;
+                }
+                idx += 1;
+
+                let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
+                    .to_string_lossy()
+                    .to_string();
+
+                // 1. Products\*\InstallProperties -> LocalPackage
+                let prop_sub = format!(r"{}\{}\InstallProperties", root_sub, sub_name);
+                let wprop = wide(&prop_sub);
+                let mut hprop: HKEY = std::ptr::null_mut();
+                if unsafe {
+                    RegOpenKeyExW(HKEY_LOCAL_MACHINE, wprop.as_ptr(), 0, access, &mut hprop)
+                } == ERROR_SUCCESS
+                {
+                    if let Some(val) = reg_query_string(hprop, "LocalPackage") {
+                        registered.insert(normalize_win_path(&val));
+                    }
+                    unsafe {
+                        RegCloseKey(hprop);
+                    }
+                }
+
+                // 2. Patches\* -> LocalPackage
+                let patch_sub = format!(r"{}\{}", root_sub, sub_name);
+                let wpatch = wide(&patch_sub);
+                let mut hpatch: HKEY = std::ptr::null_mut();
+                if unsafe {
+                    RegOpenKeyExW(HKEY_LOCAL_MACHINE, wpatch.as_ptr(), 0, access, &mut hpatch)
+                } == ERROR_SUCCESS
+                {
+                    if let Some(val) = reg_query_string(hpatch, "LocalPackage") {
+                        registered.insert(normalize_win_path(&val));
+                    }
+                    unsafe {
+                        RegCloseKey(hpatch);
+                    }
+                }
+            }
+
+            unsafe {
+                RegCloseKey(hroot);
+            }
         }
     }
 
     registered
+}
+
+pub(crate) fn decode_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    let len = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if len <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wbuf = vec![0u16; len as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wbuf.as_mut_ptr(),
+            len,
+        )
+    };
+    if written > 0 {
+        OsString::from_wide(&wbuf[..written as usize])
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 fn normalize_win_path(p: &str) -> String {
@@ -502,17 +592,17 @@ pub fn run_cleanup_async(enabled: [bool; CLEANUP_COUNT]) -> Receiver<CleanupEven
                 Ok(mut child) => {
                     if let Some(mut out) = child.stdout.take() {
                         let mut buf = [0u8; 256];
-                        let mut acc = String::new();
+                        let mut raw_acc: Vec<u8> = Vec::new();
                         let mut last_pct = String::new();
                         while let Ok(n) = out.read(&mut buf) {
                             if n == 0 {
                                 break;
                             }
-                            let chunk = String::from_utf8_lossy(&buf[..n]);
-                            acc.push_str(&chunk);
-                            while let Some(pos) = acc.find(['\r', '\n']) {
-                                let line = acc[..pos].trim().to_string();
-                                acc.drain(..=pos);
+                            raw_acc.extend_from_slice(&buf[..n]);
+                            while let Some(pos) = raw_acc.iter().position(|&b| b == b'\r' || b == b'\n') {
+                                let line_bytes: Vec<u8> = raw_acc.drain(..=pos).collect();
+                                let trimmed_bytes = &line_bytes[..line_bytes.len().saturating_sub(1)];
+                                let line = decode_console_bytes(trimmed_bytes).trim().to_string();
                                 if line.contains('%') && line != last_pct {
                                     last_pct = line.clone();
                                     let _ = tx.send(CleanupEvent::Log(format!("  [DISM] {}", line)));
