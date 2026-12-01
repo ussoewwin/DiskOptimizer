@@ -5,7 +5,7 @@
 <h1 align="center">DiskOptimizer</h1>
 
 <p align="center">
-  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, boot-time defragmentation, system cleanup, and disk benchmark utility written in Rust.</strong>
+  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, boot-time defragmentation, system cleanup, disk benchmark, and S.M.A.R.T. health monitoring utility written in Rust.</strong>
 </p>
 
 ---
@@ -27,6 +27,7 @@
   5. Orphaned Windows Installer packages — active packages are protected by a direct registry `LocalPackage` cross-check
   6. Windows WinSxS component store via `dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase`
 - **Native Disk Benchmark**: Built-in sequential and random transfer-speed benchmark implemented directly on Win32 unbuffered asynchronous I/O (`FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_OVERLAPPED`, and I/O Completion Ports) with no external benchmark binary. Supports four standard workloads (`SEQ1M Q8T1`, `SEQ1M Q1T1`, `RND4K Q32T1`, `RND4K Q1T1`), selectable pass counts (`1 / 3 / 5`) and test file sizes (`256 MiB / 512 MiB / 1 GiB / 2 GiB`), read-first execution with inter-phase cooldown, steady-state 5-second measurement after warm-up, peak MB/s reporting, and automatic cleanup of the temporary `DiskOptimizerBench.tmp` test file.
+- **Native Disk Health (S.M.A.R.T.)**: Pure Rust Win32 storage health monitor supporting PCIe NVMe (`IOCTL_STORAGE_QUERY_PROPERTY` Identify + Health Log Page `0x02` and SetupAPI/CfgMgr32 PCIe link speed & width), SATA/ATA (`IOCTL_ATA_PASS_THROUGH` / `SMART_RCV_DRIVE_DATA`), standard USB SAT (`IOCTL_SCSI_PASS_THROUGH_DIRECT`), and major USB-NVMe bridges (**Realtek RTL9210**, **ASMedia ASM236x**, **JMicron JMS583**). Displays drive health status & remaining life percentage, temperature, firmware, serial number, transfer mode, power-on hours, power cycles, host reads/writes, full localized S.M.A.R.T. attribute tables with HEX/DEC toggle, and one-click clipboard report copy.
 - **Six-language interface**: English, Japanese (`日本語`), Simplified Chinese (`简体中文`), Traditional Chinese (`繁體中文`), French (`Français`), Spanish (`Español`), switchable at runtime from Settings.
 - **Persistent configuration**: Drive selection, per-drive action, boot-time toggles, cleanup toggles, and language are stored in `settings.txt` next to the executable.
 
@@ -57,6 +58,12 @@ The reclaimable size and file count for the selected categories are shown at the
 Select the target drive, pass count (`1 / 3 / 5`), and test file size (`256 MiB / 512 MiB / 1 GiB / 2 GiB`), then click **Run All** or click an individual workload row to measure Read and Write throughput in MB/s with a live execution log.
 
 <img src="png/08_benchmark.png" width="500" alt="Benchmark tab" />
+
+### Disk Health (S.M.A.R.T.)
+
+Switch between detected physical drives at the top, inspect health status, temperature, PCIe / SATA transfer mode, firmware, serial number, power-on statistics, and host read/write totals, and review the full localized S.M.A.R.T. attribute table with HEX / DEC toggle and clipboard report export.
+
+<img src="png/09_smart.png" width="500" alt="Disk Health (S.M.A.R.T.) tab" />
 
 ### Optimization in progress — cluster map
 
@@ -149,7 +156,23 @@ The **Benchmark** tab measures sequential and random Read / Write throughput on 
 
 Each pass runs a 0.5-second warm-up followed by a 5-second steady-state measurement window. When running all tests, all Read workloads complete before Write workloads with a 3-second cooldown in between so write buffering and thermal throttling do not skew read scores.
 
-### 6. Settings
+### 6. Disk Health (S.M.A.R.T.)
+
+The **Disk Health (S.M.A.R.T.)** tab scans attached physical drives asynchronously via native Win32 IOCTLs with no external helper utilities.
+
+- **Drive Switcher Strip** — Lists each detected physical drive with its mapped drive letters (`C:`, `D:`, etc.), health status dot, remaining life percentage, and current temperature.
+- **Health & Temperature Summary** — Displays the model name, capacity, `NVMe` / `SSD` / `HDD` badge, color-coded **Health Status** (`Good`, `Caution`, `Bad`) and **Temperature** tiles, plus firmware, serial number, interface, transfer mode (including negotiated and maximum PCIe link speed/width such as `PCIe 4.0 x4 | PCIe 4.0 x4`), standard, rotation rate, power-on count, power-on hours, and total host reads/writes.
+- **S.M.A.R.T. Attribute Table** — Shows all NVMe health log attributes (`01`–`1D`, including thermal sensors and warning/critical temperature timers) or ATA S.M.A.R.T. attributes (`Current`, `Worst`, `Threshold`, `Raw Values`) with localized attribute names across all 6 languages.
+- **Controls** — Toggle raw values between **DEC** and **HEX**, click **Copy** to copy a formatted plain-text S.M.A.R.T. report to the clipboard, or click **Refresh** to re-scan drives.
+
+| Interface / Bridge | Transport Method |
+|---|---|
+| PCIe NVMe | `IOCTL_STORAGE_QUERY_PROPERTY` (`NVMeDataTypeIdentify` / `NVMeDataTypeLogPage` `0x02`) + SetupAPI / CfgMgr32 PCIe link query |
+| SATA / ATA | `IOCTL_ATA_PASS_THROUGH` / `SMART_RCV_DRIVE_DATA` (IDENTIFY, SMART READ DATA, SMART READ THRESHOLDS) |
+| USB-SATA (SAT) | `IOCTL_SCSI_PASS_THROUGH_DIRECT` (`ATA PASS-THROUGH 16`, opcode `0x85`) |
+| USB-NVMe Bridges | `IOCTL_SCSI_PASS_THROUGH_DIRECT` pass-through for Realtek RTL9210 (`0xE4`), ASMedia ASM236x (`0xE6`), and JMicron JMS583 (`0xA1`) |
+
+### 7. Settings
 
 Open the menu with the button in the title bar and choose Settings.
 
