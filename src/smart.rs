@@ -359,7 +359,192 @@ pub struct SmartDrive {
     pub host_reads_gb: Option<u64>,
     pub host_writes_gb: Option<u64>,
     pub smart_supported: bool,
+    pub apm_supported: bool,
+    pub apm_enabled: bool,
+    pub apm_level: Option<u8>,
+    pub aam_supported: bool,
+    pub aam_enabled: bool,
+    pub aam_level: Option<u8>,
     pub attributes: Vec<SmartAttribute>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SmartHistoryPoint {
+    pub ts: u64,
+    pub temp_c: Option<i32>,
+    pub health_pct: Option<u8>,
+}
+
+pub fn history_key(d: &SmartDrive) -> String {
+    let s: String = d
+        .serial
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if s.is_empty() || s.eq_ignore_ascii_case("NA") {
+        format!("disk_{}", d.disk_index)
+    } else {
+        s
+    }
+}
+
+fn history_path() -> std::path::PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("smart_history.csv")
+}
+
+pub fn load_history() -> HashMap<String, Vec<SmartHistoryPoint>> {
+    let mut map: HashMap<String, Vec<SmartHistoryPoint>> = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(history_path()) else {
+        return map;
+    };
+    for line in text.lines() {
+        let mut parts = line.split(',');
+        let (Some(ts_s), Some(key), Some(temp_s), Some(health_s)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(ts) = ts_s.trim().parse::<u64>() else {
+            continue;
+        };
+        let temp_c = temp_s.trim().parse::<i32>().ok();
+        let health_pct = health_s.trim().parse::<u8>().ok();
+        let entry = map.entry(key.trim().to_string()).or_default();
+        entry.push(SmartHistoryPoint {
+            ts,
+            temp_c,
+            health_pct,
+        });
+    }
+    for v in map.values_mut() {
+        if v.len() > 500 {
+            let drain = v.len() - 500;
+            v.drain(0..drain);
+        }
+    }
+    map
+}
+
+pub fn record_history(
+    drives: &[SmartDrive],
+    history: &mut HashMap<String, Vec<SmartHistoryPoint>>,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now == 0 {
+        return;
+    }
+    let mut changed = false;
+    for d in drives {
+        if d.temp_c.is_none() && d.health_pct.is_none() {
+            continue;
+        }
+        let key = history_key(d);
+        let entry = history.entry(key).or_default();
+        let should_add = entry
+            .last()
+            .map(|last| now.saturating_sub(last.ts) >= 10)
+            .unwrap_or(true);
+        if should_add {
+            entry.push(SmartHistoryPoint {
+                ts: now,
+                temp_c: d.temp_c,
+                health_pct: d.health_pct,
+            });
+            if entry.len() > 500 {
+                let drain = entry.len() - 500;
+                entry.drain(0..drain);
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let mut out = String::new();
+        for (key, pts) in history.iter() {
+            for pt in pts {
+                let ts_s = pt.ts;
+                let t_s = pt.temp_c.map(|v| v.to_string()).unwrap_or_default();
+                let h_s = pt.health_pct.map(|v| v.to_string()).unwrap_or_default();
+                out.push_str(&format!("{},{},{},{}\n", ts_s, key, t_s, h_s));
+            }
+        }
+        let _ = std::fs::write(history_path(), out);
+    }
+}
+
+/// Execute ATA SET FEATURES (0xEF) with no data transfer for AAM / APM control.
+fn ata_set_features(disk_index: u32, subcommand: u8, sector_count: u8) -> Result<(), String> {
+    let dev_path = format!(r"\\.\PhysicalDrive{}", disk_index);
+    let h = open_device(&dev_path, FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+        .ok_or_else(|| format!("Failed to open {}", dev_path))?;
+    let _guard = HandleGuard(h);
+
+    let hdr_size = std::mem::size_of::<AtaPassThroughEx>();
+    let mut hdr = AtaPassThroughEx {
+        length: hdr_size as u16,
+        ata_flags: 0, // no data transfer
+        path_id: 0,
+        target_id: 0,
+        lun: 0,
+        reserved_as_uchar: 0,
+        data_transfer_length: 0,
+        time_out_value: 5,
+        reserved_as_ulong: 0,
+        data_buffer_offset: hdr_size,
+        previous_task_file: [0; 8],
+        current_task_file: [0; 8],
+    };
+    hdr.current_task_file[0] = subcommand;
+    hdr.current_task_file[1] = sector_count;
+    hdr.current_task_file[5] = 0xA0;
+    hdr.current_task_file[6] = 0xEF; // SET FEATURES
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_ATA_PASS_THROUGH,
+            &mut hdr as *mut _ as *mut _,
+            hdr_size as u32,
+            &mut hdr as *mut _ as *mut _,
+            hdr_size as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err("IOCTL_ATA_PASS_THROUGH (SET FEATURES) failed".to_string());
+    }
+    // ATA status register bit 0 == ERR
+    if (hdr.current_task_file[6] & 0x01) != 0 {
+        return Err(format!(
+            "Drive rejected SET FEATURES (err=0x{:02X})",
+            hdr.current_task_file[0]
+        ));
+    }
+    Ok(())
+}
+
+/// Set or disable Advanced Power Management (APM: level 0x01..=0xFE, None = disable).
+pub fn set_apm(disk_index: u32, level: Option<u8>) -> Result<(), String> {
+    match level {
+        Some(v) => ata_set_features(disk_index, 0x05, v.clamp(0x01, 0xFE)),
+        None => ata_set_features(disk_index, 0x85, 0),
+    }
+}
+
+/// Set or disable Automatic Acoustic Management (AAM: level 0x80..=0xFE, None = disable).
+pub fn set_aam(disk_index: u32, level: Option<u8>) -> Result<(), String> {
+    match level {
+        Some(v) => ata_set_features(disk_index, 0x42, v.clamp(0x80, 0xFE)),
+        None => ata_set_features(disk_index, 0xC2, 0),
+    }
 }
 
 impl SmartDrive {
@@ -1756,7 +1941,7 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
             drive.rotation = format!("{} RPM", rpm);
         }
 
-        // Features
+        // Features + AAM/APM detection
         let mut feats = Vec::new();
         if (ata_word(&id, 82) & 1) != 0 {
             feats.push("S.M.A.R.T.");
@@ -1767,8 +1952,25 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
         if (ata_word(&id, 169) & 1) != 0 {
             feats.push("TRIM");
         }
-        if (ata_word(&id, 83) & (1 << 3)) != 0 {
+        let w83 = ata_word(&id, 83);
+        let w86 = ata_word(&id, 86);
+        if (w83 & (1 << 3)) != 0 {
             feats.push("APM");
+            drive.apm_supported = true;
+            drive.apm_enabled = (w86 & (1 << 3)) != 0;
+            let apm_val = (ata_word(&id, 91) & 0xFF) as u8;
+            if drive.apm_enabled && apm_val > 0 {
+                drive.apm_level = Some(apm_val);
+            }
+        }
+        if (w83 & (1 << 9)) != 0 {
+            feats.push("AAM");
+            drive.aam_supported = true;
+            drive.aam_enabled = (w86 & (1 << 9)) != 0;
+            let aam_val = (ata_word(&id, 94) & 0xFF) as u8;
+            if drive.aam_enabled && aam_val >= 0x80 {
+                drive.aam_level = Some(aam_val);
+            }
         }
         if !feats.is_empty() {
             drive.features = feats.join(", ");
@@ -2173,6 +2375,12 @@ pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
             host_reads_gb: None,
             host_writes_gb: None,
             smart_supported: false,
+            apm_supported: false,
+            apm_enabled: false,
+            apm_level: None,
+            aam_supported: false,
+            aam_enabled: false,
+            aam_level: None,
             attributes: Vec::new(),
         };
 

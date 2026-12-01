@@ -3,6 +3,7 @@
 
 # User runtime settings
 settings.txt
+smart_history.csv
 
 # Debug symbols
 *.pdb

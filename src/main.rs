@@ -187,6 +187,15 @@ pub struct App {
     smart_scanned: bool,
     smart_rx: Option<Receiver<Vec<smart::SmartDrive>>>,
     smart_raw_dec: bool,
+    smart_history: std::collections::HashMap<String, Vec<smart::SmartHistoryPoint>>,
+    smart_auto_min: u32,
+    smart_warn_temp: i32,
+    smart_last_refresh: f64,
+    smart_alerted: std::collections::HashSet<String>,
+    smart_show_graph: bool,
+    smart_aam_apm_open: bool,
+    smart_apm_val: u8,
+    smart_aam_val: u8,
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -297,6 +306,17 @@ impl App {
             .get("Bench_Drive")
             .and_then(|v| drives.iter().position(|d| d.letter == v.as_str()))
             .unwrap_or_else(|| drives.iter().position(|d| !d.is_network).unwrap_or(0));
+        let smart_auto_min = cfg
+            .get("Smart_AutoRefreshMin")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&m| matches!(m, 0 | 1 | 5 | 10))
+            .unwrap_or(0);
+        let smart_warn_temp = cfg
+            .get("Smart_WarnTemp")
+            .and_then(|v| v.parse::<i32>().ok())
+            .map(|t| t.clamp(45, 85))
+            .unwrap_or(55);
+        let smart_history = smart::load_history();
         let mut app = App {
             lang,
             tab: 0,
@@ -352,6 +372,15 @@ impl App {
             smart_scanned: false,
             smart_rx: None,
             smart_raw_dec: true,
+            smart_history,
+            smart_auto_min,
+            smart_warn_temp,
+            smart_last_refresh: 0.0,
+            smart_alerted: std::collections::HashSet::new(),
+            smart_show_graph: false,
+            smart_aam_apm_open: false,
+            smart_apm_val: 0x80,
+            smart_aam_val: 0x80,
         };
         app.reset_map(70.0, true);
         app.load_boot_rows();
@@ -478,6 +507,8 @@ impl App {
             "ColorblindMap={}",
             if self.colorblind_map { "True" } else { "False" }
         ));
+        lines.push(format!("Smart_AutoRefreshMin={}", self.smart_auto_min));
+        lines.push(format!("Smart_WarnTemp={}", self.smart_warn_temp));
         settings::save(&lines);
         self.saved_once = true;
     }
@@ -739,8 +770,11 @@ impl App {
         if let Some(rx) = self.smart_rx.take() {
             match rx.try_recv() {
                 Ok(drives) => {
+                    smart::record_history(&drives, &mut self.smart_history);
+                    self.check_smart_alerts(&drives);
                     self.smart_drives = drives;
                     self.smart_scanned = true;
+                    self.smart_last_refresh = self.now;
                     if self.smart_selected >= self.smart_drives.len() {
                         self.smart_selected = 0;
                     }
@@ -751,6 +785,11 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
+        } else if self.smart_auto_min > 0
+            && self.now - self.smart_last_refresh >= (self.smart_auto_min as f64) * 60.0
+        {
+            self.smart_last_refresh = self.now;
+            self.smart_rx = Some(smart::scan_async());
         }
         if let Some(rx) = self.cleanup_run_rx.take() {
             let mut still_running = true;
@@ -2949,6 +2988,42 @@ impl App {
             });
     }
 
+    fn check_smart_alerts(&mut self, drives: &[smart::SmartDrive]) {
+        let lang = self.lang;
+        for d in drives {
+            let key_base = smart::history_key(d);
+            // Temperature alert
+            let t_key = format!("temp:{}", key_base);
+            if let Some(tc) = d.temp_c {
+                if tc >= self.smart_warn_temp {
+                    if self.smart_alerted.insert(t_key) {
+                        let title = t(lang, "SmartWarnTempTitle");
+                        let body = format!("{} ({}) : {} °C", d.model, d.letters_display(), tc);
+                        tray::show_alert_balloon(title, &body, tc >= 65);
+                    }
+                } else {
+                    self.smart_alerted.remove(&t_key);
+                }
+            }
+            // Health status alert
+            let h_key = format!("health:{}", key_base);
+            if matches!(d.health, smart::HealthStatus::Caution | smart::HealthStatus::Bad) {
+                if self.smart_alerted.insert(h_key) {
+                    let title = t(lang, "SmartWarnHealthTitle");
+                    let st = if d.health == smart::HealthStatus::Bad {
+                        t(lang, "SmartBad")
+                    } else {
+                        t(lang, "SmartCaution")
+                    };
+                    let body = format!("{} ({}) : {}", d.model, d.letters_display(), st);
+                    tray::show_alert_balloon(title, &body, d.health == smart::HealthStatus::Bad);
+                }
+            } else {
+                self.smart_alerted.remove(&h_key);
+            }
+        }
+    }
+
     fn smart_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
         let lang = self.lang;
         let scanning = self.smart_rx.is_some();
@@ -2989,21 +3064,53 @@ impl App {
             p.rect_stroke(top_rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
         }
 
-        // Right-side controls: Refresh, Copy, HEX/DEC toggle
+        // Right-side controls: Refresh, Copy, HEX/DEC, Graph/Attr, Auto-Refresh, optional AAM/APM
         let btn_h = 30.0;
         let btn_y = top_rect.center().y - btn_h * 0.5;
         let refresh_rect = Rect::from_min_size(
-            Pos2::new(top_rect.max.x - 102.0, btn_y),
-            Vec2::new(90.0, btn_h),
+            Pos2::new(top_rect.max.x - 94.0, btn_y),
+            Vec2::new(82.0, btn_h),
         );
         let copy_rect = Rect::from_min_size(
-            Pos2::new(refresh_rect.min.x - 84.0, btn_y),
-            Vec2::new(76.0, btn_h),
+            Pos2::new(refresh_rect.min.x - 72.0, btn_y),
+            Vec2::new(66.0, btn_h),
         );
         let raw_rect = Rect::from_min_size(
-            Pos2::new(copy_rect.min.x - 66.0, btn_y),
-            Vec2::new(58.0, btn_h),
+            Pos2::new(copy_rect.min.x - 58.0, btn_y),
+            Vec2::new(52.0, btn_h),
         );
+        let view_rect = Rect::from_min_size(
+            Pos2::new(raw_rect.min.x - 78.0, btn_y),
+            Vec2::new(72.0, btn_h),
+        );
+        let auto_rect = Rect::from_min_size(
+            Pos2::new(view_rect.min.x - 86.0, btn_y),
+            Vec2::new(80.0, btn_h),
+        );
+        let mut right_edge = auto_rect.min.x;
+
+        let selected_supports_aam_apm = self
+            .smart_drives
+            .get(self.smart_selected)
+            .map(|d| d.apm_supported || d.aam_supported)
+            .unwrap_or(false);
+        if selected_supports_aam_apm {
+            let aam_rect = Rect::from_min_size(
+                Pos2::new(auto_rect.min.x - 78.0, btn_y),
+                Vec2::new(72.0, btn_h),
+            );
+            right_edge = aam_rect.min.x;
+            if self
+                .button(ui, aam_rect, t(lang, "SmartAamApm"), C_FIELD_BG, C_CYAN, 11.0, 6, true)
+                .clicked()
+            {
+                if let Some(d) = self.smart_drives.get(self.smart_selected) {
+                    self.smart_apm_val = d.apm_level.unwrap_or(0x80);
+                    self.smart_aam_val = d.aam_level.unwrap_or(0x80);
+                }
+                self.smart_aam_apm_open = true;
+            }
+        }
 
         let refresh_lbl = if scanning {
             t(lang, "BtnScanning")
@@ -3040,9 +3147,40 @@ impl App {
         {
             self.smart_raw_dec = !self.smart_raw_dec;
         }
+        let view_lbl = if self.smart_show_graph {
+            t(lang, "SmartViewAttr")
+        } else {
+            t(lang, "SmartViewGraph")
+        };
+        let view_fg = if self.smart_show_graph { C_ACCENT } else { C_TEXT2 };
+        if self
+            .button(ui, view_rect, view_lbl, C_FIELD_BG, view_fg, 11.0, 6, true)
+            .clicked()
+        {
+            self.smart_show_graph = !self.smart_show_graph;
+        }
+        let auto_lbl = if self.smart_auto_min == 0 {
+            t(lang, "SmartAutoOff").to_string()
+        } else {
+            tf(lang, "SmartAutoMin", &[Arg::from(self.smart_auto_min as i64)])
+        };
+        let auto_fg = if self.smart_auto_min > 0 { C_ACCENT } else { C_TEXT2 };
+        if self
+            .button(ui, auto_rect, &auto_lbl, C_FIELD_BG, auto_fg, 10.5, 6, true)
+            .clicked()
+        {
+            self.smart_auto_min = match self.smart_auto_min {
+                0 => 1,
+                1 => 5,
+                5 => 10,
+                _ => 0,
+            };
+            self.smart_last_refresh = self.now;
+            self.save_settings();
+        }
 
         // Left-side drive tabs
-        let tabs_right_limit = raw_rect.min.x - 12.0;
+        let tabs_right_limit = right_edge - 10.0;
         let mut dx = top_rect.min.x + 12.0;
         let mut clicked_drive: Option<usize> = None;
         for (i, d) in self.smart_drives.iter().enumerate() {
@@ -3283,9 +3421,13 @@ impl App {
             }
         }
 
-        // 3) S.M.A.R.T. Attribute Table
+        // 3) S.M.A.R.T. Attribute Table or History Graph
         let tbl_top = sum_rect.max.y + 10.0;
         let tbl_rect = Rect::from_min_max(Pos2::new(rect.min.x, tbl_top), rect.max);
+        if self.smart_show_graph {
+            self.smart_graph_panel(ui, tbl_rect, &drive);
+            return;
+        }
         let hdr_h = 28.0;
         {
             let p = ui.painter();
@@ -3421,6 +3563,278 @@ impl App {
                     }
                 }
             });
+    }
+
+    fn smart_graph_panel(&self, ui: &mut egui::Ui, rect: Rect, drive: &smart::SmartDrive) {
+        let lang = self.lang;
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(10), C_CARD_BG);
+        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+
+        let key = smart::history_key(drive);
+        let pts = self.smart_history.get(&key);
+        if pts.map(|v| v.is_empty()).unwrap_or(true) {
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                t(lang, "SmartGraphEmpty"),
+                FontId::proportional(12.5),
+                C_TEXT3,
+            );
+            return;
+        }
+        let pts = pts.unwrap();
+        let pad = 14.0;
+        let gap = 10.0;
+        let half_h = ((rect.height() - pad * 2.0 - gap) * 0.5).max(60.0);
+        let top_box = Rect::from_min_size(
+            Pos2::new(rect.min.x + pad, rect.min.y + pad),
+            Vec2::new(rect.width() - pad * 2.0, half_h),
+        );
+        let bot_box = Rect::from_min_size(
+            Pos2::new(rect.min.x + pad, top_box.max.y + gap),
+            Vec2::new(rect.width() - pad * 2.0, half_h),
+        );
+
+        let draw_series = |box_r: Rect,
+                           title: &str,
+                           unit: &str,
+                           values: Vec<f32>,
+                           y_min: f32,
+                           y_max: f32,
+                           warn_line: Option<f32>,
+                           line_col: Color32| {
+            p.rect_filled(box_r, CornerRadius::same(8), C_NAV_BG);
+            p.rect_stroke(box_r, CornerRadius::same(8), Stroke::new(1.0, C_BORDER), StrokeKind::Inside);
+
+            p.text(
+                Pos2::new(box_r.min.x + 12.0, box_r.min.y + 13.0),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(11.5),
+                C_TEXT2,
+            );
+            if !values.is_empty() {
+                let vmin = values.iter().copied().fold(f32::INFINITY, f32::min);
+                let vmax = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let vlast = *values.last().unwrap();
+                let stat = format!(
+                    "Min {:.0}{}  /  Max {:.0}{}  /  Now {:.0}{}  ({} pts)",
+                    vmin,
+                    unit,
+                    vmax,
+                    unit,
+                    vlast,
+                    unit,
+                    values.len()
+                );
+                p.text(
+                    Pos2::new(box_r.max.x - 12.0, box_r.min.y + 13.0),
+                    Align2::RIGHT_CENTER,
+                    stat,
+                    FontId::monospace(10.5),
+                    line_col,
+                );
+            }
+
+            let plot = Rect::from_min_max(
+                Pos2::new(box_r.min.x + 40.0, box_r.min.y + 26.0),
+                Pos2::new(box_r.max.x - 14.0, box_r.max.y - 12.0),
+            );
+            // Horizontal grid lines
+            let range = (y_max - y_min).max(1.0);
+            for step in 0..=2 {
+                let frac = step as f32 / 2.0;
+                let y = plot.max.y - frac * plot.height();
+                let val = y_min + frac * range;
+                p.line_segment(
+                    [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                    Stroke::new(0.8, C_BORDER),
+                );
+                p.text(
+                    Pos2::new(plot.min.x - 6.0, y),
+                    Align2::RIGHT_CENTER,
+                    format!("{:.0}", val),
+                    FontId::monospace(9.5),
+                    C_TEXT3,
+                );
+            }
+            // Warning threshold line
+            if let Some(wl) = warn_line {
+                let f = ((wl - y_min) / range).clamp(0.0, 1.0);
+                let wy = plot.max.y - f * plot.height();
+                p.line_segment(
+                    [Pos2::new(plot.min.x, wy), Pos2::new(plot.max.x, wy)],
+                    Stroke::new(1.0, C_AMBER.linear_multiply(0.75)),
+                );
+            }
+            if values.is_empty() {
+                return;
+            }
+            let n = values.len();
+            let mut coords = Vec::with_capacity(n);
+            for (i, &v) in values.iter().enumerate() {
+                let x = if n == 1 {
+                    plot.center().x
+                } else {
+                    plot.min.x + (i as f32 / (n - 1) as f32) * plot.width()
+                };
+                let f = ((v - y_min) / range).clamp(0.0, 1.0);
+                let y = plot.max.y - f * plot.height();
+                coords.push(Pos2::new(x, y));
+            }
+            if coords.len() >= 2 {
+                for w in coords.windows(2) {
+                    p.line_segment([w[0], w[1]], Stroke::new(2.0, line_col));
+                }
+            }
+            if let Some(&last_pt) = coords.last() {
+                p.circle_filled(last_pt, 3.5, line_col);
+            }
+        };
+
+        let temps: Vec<f32> = pts.iter().filter_map(|pt| pt.temp_c.map(|v| v as f32)).collect();
+        let t_max = temps
+            .iter()
+            .copied()
+            .fold(self.smart_warn_temp as f32 + 10.0, f32::max)
+            .max(70.0);
+        draw_series(
+            top_box,
+            t(lang, "SmartTempGraph"),
+            "°C",
+            temps,
+            20.0,
+            t_max,
+            Some(self.smart_warn_temp as f32),
+            C_CYAN,
+        );
+
+        let healths: Vec<f32> = pts
+            .iter()
+            .filter_map(|pt| pt.health_pct.map(|v| v as f32))
+            .collect();
+        draw_series(
+            bot_box,
+            t(lang, "SmartHealthGraph"),
+            "%",
+            healths,
+            0.0,
+            100.0,
+            None,
+            C_GREEN,
+        );
+    }
+
+    fn aam_apm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.smart_aam_apm_open {
+            return;
+        }
+        let Some(drive) = self.smart_drives.get(self.smart_selected).cloned() else {
+            self.smart_aam_apm_open = false;
+            return;
+        };
+        let lang = self.lang;
+        let mut close = false;
+        let mut trigger_rescan = false;
+
+        egui::Window::new(t(lang, "SmartAamApm"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(420.0, 230.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_APP_BG)
+                    .stroke(Stroke::new(1.0, C_BORDER2))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(16.0),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}  ({})", drive.model, drive.letters_display()))
+                        .size(13.0)
+                        .color(C_TEXT),
+                );
+                ui.add_space(10.0);
+
+                if drive.apm_supported {
+                    ui.label(
+                        egui::RichText::new(t(lang, "SmartApmTitle"))
+                            .size(11.5)
+                            .color(C_TEXT2),
+                    );
+                    ui.horizontal(|ui| {
+                        let mut v = self.smart_apm_val as u32;
+                        ui.add(egui::Slider::new(&mut v, 0x01..=0xFE).hexadecimal(2, false, true));
+                        self.smart_apm_val = v as u8;
+                        if ui.button(t(lang, "BtnApply")).clicked() {
+                            match smart::set_apm(drive.disk_index, Some(self.smart_apm_val)) {
+                                Ok(()) => {
+                                    self.status_text = t(lang, "SmartApplied").to_string();
+                                    trigger_rescan = true;
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        }
+                        if ui.button(t(lang, "SmartDisable")).clicked() {
+                            match smart::set_apm(drive.disk_index, None) {
+                                Ok(()) => {
+                                    self.status_text = t(lang, "SmartApplied").to_string();
+                                    trigger_rescan = true;
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+
+                if drive.aam_supported {
+                    ui.label(
+                        egui::RichText::new(t(lang, "SmartAamTitle"))
+                            .size(11.5)
+                            .color(C_TEXT2),
+                    );
+                    ui.horizontal(|ui| {
+                        let mut v = self.smart_aam_val as u32;
+                        ui.add(egui::Slider::new(&mut v, 0x80..=0xFE).hexadecimal(2, false, true));
+                        self.smart_aam_val = v as u8;
+                        if ui.button(t(lang, "BtnApply")).clicked() {
+                            match smart::set_aam(drive.disk_index, Some(self.smart_aam_val)) {
+                                Ok(()) => {
+                                    self.status_text = t(lang, "SmartApplied").to_string();
+                                    trigger_rescan = true;
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        }
+                        if ui.button(t(lang, "SmartDisable")).clicked() {
+                            match smart::set_aam(drive.disk_index, None) {
+                                Ok(()) => {
+                                    self.status_text = t(lang, "SmartApplied").to_string();
+                                    trigger_rescan = true;
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t(lang, "BtnOk")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if trigger_rescan && self.smart_rx.is_none() {
+            self.smart_rx = Some(smart::scan_async());
+        }
+        if close {
+            self.smart_aam_apm_open = false;
+        }
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -3755,6 +4169,7 @@ impl eframe::App for App {
 
         self.menu_popup(ui);
         self.settings_dialog(&ctx);
+        self.aam_apm_dialog(&ctx);
     }
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {

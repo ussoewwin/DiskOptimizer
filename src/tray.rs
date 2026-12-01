@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -227,4 +228,76 @@ fn wake_main_window() {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Show a native Windows notification-area warning/error balloon on a short-lived background thread.
+pub fn show_alert_balloon(title: &str, body: &str, is_error: bool) {
+    let title_owned = title.to_string();
+    let body_owned = body.to_string();
+    std::thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide("DiskOptimizerAlertClass");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let mut hicon = LoadIconW(hinst, 1usize as *const u16);
+        if hicon.is_null() {
+            hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        }
+
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 2;
+        nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+        nid.hIcon = hicon;
+        nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_WARNING };
+
+        let tip = wide("DiskOptimizer");
+        for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
+            *dst = src;
+        }
+        let wt = wide(&title_owned);
+        for (dst, &src) in nid.szInfoTitle.iter_mut().zip(wt.iter()) {
+            *dst = src;
+        }
+        let wb = wide(&body_owned);
+        for (dst, &src) in nid.szInfo.iter_mut().zip(wb.iter()) {
+            *dst = src;
+        }
+
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(hwnd);
+    });
 }
