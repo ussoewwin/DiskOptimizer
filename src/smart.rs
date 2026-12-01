@@ -15,6 +15,7 @@ const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
 const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_D02C;
+const IOCTL_SCSI_MINIPORT: u32 = 0x0004_D008;
 const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
 const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
 
@@ -1874,7 +1875,15 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
     let ident = ata_read_sector(h, disk_index, is_usb, 0, 1, 0, 0, 0, 0xEC);
     let smart_data = ata_read_sector(h, disk_index, is_usb, 0xD0, 1, 1, 0x4F, 0xC2, 0xB0);
     let smart_thresh = ata_read_sector(h, disk_index, is_usb, 0xD1, 1, 1, 0x4F, 0xC2, 0xB0);
+    apply_ata_sectors(ident, smart_data, smart_thresh, drive)
+}
 
+fn apply_ata_sectors(
+    ident: Option<[u8; 512]>,
+    smart_data: Option<[u8; 512]>,
+    smart_thresh: Option<[u8; 512]>,
+    drive: &mut SmartDrive,
+) -> bool {
     if ident.is_none() && smart_data.is_none() {
         return false;
     }
@@ -1891,6 +1900,16 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
         }
         if !model.is_empty() {
             drive.model = model;
+        }
+        // Derive capacity from IDENTIFY LBA48 (words 100..103) when OS disk length is unavailable (e.g. RAID member)
+        if drive.capacity_bytes == 0 {
+            let lba48 = (ata_word(&id, 100) as u64)
+                | ((ata_word(&id, 101) as u64) << 16)
+                | ((ata_word(&id, 102) as u64) << 32)
+                | ((ata_word(&id, 103) as u64) << 48);
+            if lba48 > 0 {
+                drive.capacity_bytes = lba48.saturating_mul(512);
+            }
         }
 
         // SATA transfer mode
@@ -2411,6 +2430,9 @@ pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
         drives.push(drive);
     }
 
+    // Step 4: Scan Intel RST / VMD & SAS RAID controllers via CSMI and Intel NVMe miniport IOCTLs
+    scan_raid_controllers(&mut drives);
+
     drives.sort_by(|a, b| {
         let ka = a.letters.first().map(|s| s.as_str()).unwrap_or("~");
         let kb = b.letters.first().map(|s| s.as_str()).unwrap_or("~");
@@ -2418,6 +2440,404 @@ pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
     });
 
     drives
+}
+
+// ------------------------------------------------------------------ RAID / Controller Pass-Through (CSMI & Intel RST/VMD NVMe)
+
+#[repr(C)]
+struct SrbIoControl {
+    header_length: u32,
+    signature: [u8; 8],
+    timeout: u32,
+    control_code: u32,
+    return_code: u32,
+    length: u32,
+}
+
+const CC_CSMI_SAS_GET_PHY_INFO: u32 = 20;
+const CC_CSMI_SAS_STP_PASSTHRU: u32 = 25;
+const CSMI_SAS_STP_READ: u32 = 0x0000_0001;
+const CSMI_SAS_STP_PIO: u32 = 0x0000_0010;
+const NVME_PASS_THROUGH_SRB_IO_CODE: u32 = 0xE000_2000;
+
+struct CsmiPhyTarget {
+    phy_id: u8,
+    port_id: u8,
+    sas_addr: [u8; 8],
+}
+
+/// Query CSMI SAS/SATA PHY table on `\\.\ScsiN:` (Intel RST, LSI/Broadcom, Marvell, HighPoint).
+fn csmi_get_phy_targets(h: HANDLE) -> Vec<CsmiPhyTarget> {
+    // SRB_IO_CONTROL(28) + CSMI_SAS_PHY_INFO (4 + 32 * 80 = 2564 bytes)
+    let hdr_size = std::mem::size_of::<SrbIoControl>();
+    let body_size = 4 + 32 * 80;
+    let total = hdr_size + body_size;
+    let mut buf = vec![0u8; total];
+
+    let srb = SrbIoControl {
+        header_length: hdr_size as u32,
+        signature: *b"CSMISAS\0",
+        timeout: 10,
+        control_code: CC_CSMI_SAS_GET_PHY_INFO,
+        return_code: 0,
+        length: body_size as u32,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(&srb as *const _ as *const u8, buf.as_mut_ptr(), hdr_size);
+    }
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_SCSI_MINIPORT,
+            buf.as_ptr() as *const _,
+            total as u32,
+            buf.as_mut_ptr() as *mut _,
+            total as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < hdr_size + 4 {
+        return Vec::new();
+    }
+    let ret_code = u32::from_le_bytes(buf[20..24].try_into().unwrap_or([1; 4]));
+    if ret_code != 0 {
+        return Vec::new();
+    }
+
+    let num_phys = buf[hdr_size].min(32) as usize;
+    let mut targets = Vec::new();
+    for i in 0..num_phys {
+        // Each CSMI_SAS_PHY_ENTITY is 80 bytes:
+        // [0..28] Identify, [28] bPortIdentifier, [29] bNegotiatedLinkRate, [30] bMinimumLinkRate,
+        // [31] bMaximumLinkRate, [32] bPhyChangeCount, [33] bAutoDiscover, [34] bPhyFeatures,
+        // [35] bReserved, [36..64] Attached (CSMI_SAS_IDENTIFY: [36]=bDeviceType, [37]=bRestricted,
+        // [38]=bInitiatorPortProtocol, [39]=bTargetPortProtocol, [40..48]=bRestricted2,
+        // [48..56]=bSASAddress, [56]=bPhyIdentifier)
+        let off = hdr_size + 4 + i * 80;
+        if off + 80 > buf.len() {
+            break;
+        }
+        let port_id = buf[off + 28];
+        let attached_dev_type = buf[off + 36];
+        let attached_target_proto = buf[off + 39];
+        // Attached end device (1) with STP/SATA protocol bit (0x04 or 0x01)
+        if attached_dev_type == 0 {
+            continue;
+        }
+        if (attached_target_proto & 0x05) == 0 && attached_target_proto != 0 {
+            continue;
+        }
+        let mut sas_addr = [0u8; 8];
+        sas_addr.copy_from_slice(&buf[off + 48..off + 56]);
+        let phy_id = buf[off + 56];
+        if sas_addr.iter().all(|&b| b == 0) {
+            continue;
+        }
+        targets.push(CsmiPhyTarget {
+            phy_id,
+            port_id,
+            sas_addr,
+        });
+    }
+    targets
+}
+
+/// Send a 512-byte PIO Data-In SATA FIS via CSMI STP Pass-Through (`CC_CSMI_SAS_STP_PASSTHRU`).
+fn csmi_stp_read512(
+    h: HANDLE,
+    target: &CsmiPhyTarget,
+    features: u8,
+    sector_count: u8,
+    lba_low: u8,
+    lba_mid: u8,
+    lba_high: u8,
+    command: u8,
+) -> Option<[u8; 512]> {
+    // SRB_IO_CONTROL (28)
+    // + CSMI_SAS_STP_PASSTHRU (40 bytes):
+    //   [0] bPhyIdentifier, [1] bPortIdentifier, [2] bConnectionRate, [3] bReserved,
+    //   [4..12] bDestinationSASAddress, [12..16] bReserved2,
+    //   [16..36] bCommandFIS (20 bytes), [36..40] uFlags (u32 LE), [40..44] uDataLength (u32 LE) -> 44 bytes!
+    // + CSMI_SAS_STP_PASSTHRU_STATUS (36 bytes):
+    //   [0] bConnectionStatus, [1..4] bReserved, [4..24] bStatusFIS (20 bytes),
+    //   [24..28] uSCR[0], [28..32] uDataBytes, [32..36] uReserved -> 32 bytes (standard CSMI 0.81: 1+3+20+4+4 = 32)
+    // + bDataBuffer (512 bytes)
+    let hdr_size = std::mem::size_of::<SrbIoControl>();
+    let req_size = 44usize;
+    let status_size = 32usize;
+    let body_size = req_size + status_size + 512;
+    let total = hdr_size + body_size;
+    let mut buf = vec![0u8; total];
+
+    let srb = SrbIoControl {
+        header_length: hdr_size as u32,
+        signature: *b"CSMISAS\0",
+        timeout: 10,
+        control_code: CC_CSMI_SAS_STP_PASSTHRU,
+        return_code: 0,
+        length: body_size as u32,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(&srb as *const _ as *const u8, buf.as_mut_ptr(), hdr_size);
+    }
+
+    let p = hdr_size;
+    buf[p] = target.phy_id;
+    buf[p + 1] = target.port_id;
+    buf[p + 2] = 0; // negotiated rate
+    buf[p + 4..p + 12].copy_from_slice(&target.sas_addr);
+
+    // Register Host-to-Device FIS (0x27)
+    let fis = p + 16;
+    buf[fis] = 0x27; // FIS Type: Register H2D
+    buf[fis + 1] = 0x80; // Command bit set
+    buf[fis + 2] = command;
+    buf[fis + 3] = features;
+    buf[fis + 4] = lba_low;
+    buf[fis + 5] = lba_mid;
+    buf[fis + 6] = lba_high;
+    buf[fis + 7] = 0xA0; // Device
+    buf[fis + 12] = sector_count;
+
+    let flags = CSMI_SAS_STP_READ | CSMI_SAS_STP_PIO;
+    buf[p + 36..p + 40].copy_from_slice(&flags.to_le_bytes());
+    buf[p + 40..p + 44].copy_from_slice(&512u32.to_le_bytes());
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_SCSI_MINIPORT,
+            buf.as_ptr() as *const _,
+            total as u32,
+            buf.as_mut_ptr() as *mut _,
+            total as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < total {
+        return None;
+    }
+    let ret_code = u32::from_le_bytes(buf[20..24].try_into().unwrap_or([1; 4]));
+    if ret_code != 0 {
+        return None;
+    }
+    let data_off = hdr_size + req_size + status_size;
+    let slice = &buf[data_off..data_off + 512];
+    if slice.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut out = [0u8; 512];
+    out.copy_from_slice(slice);
+    Some(out)
+}
+
+/// Intel RST / VMD NVMe Miniport Pass-Through (`Signature = "IntelNvm"`, `NVME_PASS_THROUGH_SRB_IO_CODE`).
+fn intel_vmd_nvme_admin_read(
+    h: HANDLE,
+    opcode: u8,
+    cdw10: u32,
+    nsid: u32,
+    len: usize,
+) -> Option<Vec<u8>> {
+    // SRB_IO_CONTROL (28)
+    // + NVME_PASS_THROUGH_IOCTL fixed header (after SRB_IO_CONTROL):
+    //   VendorSpecific[6] (24 bytes) + NVMeCmd[16] (64 bytes) + CplEntry[4] (16 bytes)
+    //   + Direction (4 bytes: 2 = NVME_FROM_DEV_TO_HOST) + QueueId (4 bytes)
+    //   + DataBufferLen (4 bytes) + MetaDataLen (4 bytes) + ReturnBufferLen (4 bytes)
+    //   = 124 bytes -> total header = 28 + 124 = 152 bytes
+    let srb_size = std::mem::size_of::<SrbIoControl>();
+    let ioctl_extra = 124usize;
+    let hdr_total = srb_size + ioctl_extra;
+    let total = hdr_total + len;
+    let mut buf = vec![0u8; total];
+
+    let srb = SrbIoControl {
+        header_length: srb_size as u32,
+        signature: *b"IntelNvm",
+        timeout: 10,
+        control_code: NVME_PASS_THROUGH_SRB_IO_CODE,
+        return_code: 0,
+        length: (ioctl_extra + len) as u32,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(&srb as *const _ as *const u8, buf.as_mut_ptr(), srb_size);
+    }
+
+    // NVMeCmd starts at srb_size + 24 (64 bytes = 16 u32s)
+    let cmd_off = srb_size + 24;
+    buf[cmd_off..cmd_off + 4].copy_from_slice(&(opcode as u32).to_le_bytes()); // CDW0
+    buf[cmd_off + 4..cmd_off + 8].copy_from_slice(&nsid.to_le_bytes()); // CDW1 (NSID)
+    buf[cmd_off + 40..cmd_off + 44].copy_from_slice(&cdw10.to_le_bytes()); // CDW10
+
+    // Direction (2 = From Device to Host) at srb_size + 24 + 64 + 16 = srb_size + 104
+    let dir_off = srb_size + 104;
+    buf[dir_off..dir_off + 4].copy_from_slice(&2u32.to_le_bytes()); // Direction = FROM_DEV_TO_HOST
+    buf[dir_off + 4..dir_off + 8].copy_from_slice(&0u32.to_le_bytes()); // QueueId = 0 (Admin)
+    buf[dir_off + 8..dir_off + 12].copy_from_slice(&(len as u32).to_le_bytes()); // DataBufferLen
+    buf[dir_off + 12..dir_off + 16].copy_from_slice(&0u32.to_le_bytes()); // MetaDataLen
+    buf[dir_off + 16..dir_off + 20].copy_from_slice(&(total as u32).to_le_bytes()); // ReturnBufferLen
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_SCSI_MINIPORT,
+            buf.as_ptr() as *const _,
+            total as u32,
+            buf.as_mut_ptr() as *mut _,
+            total as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < hdr_total + 192.min(len) {
+        return None;
+    }
+    let ret_code = u32::from_le_bytes(buf[20..24].try_into().unwrap_or([1; 4]));
+    if ret_code != 0 {
+        return None;
+    }
+    Some(buf[hdr_total..total].to_vec())
+}
+
+fn merge_or_push_raid_drive(drives: &mut Vec<SmartDrive>, candidate: SmartDrive) {
+    let cand_serial = candidate.serial.trim().to_ascii_uppercase();
+    if !cand_serial.is_empty() && cand_serial != "N/A" {
+        if let Some(existing) = drives
+            .iter_mut()
+            .find(|d| d.serial.trim().to_ascii_uppercase() == cand_serial)
+        {
+            // Enrich existing PhysicalDrive if it lacked S.M.A.R.T. (e.g. behind Intel VMD/RST)
+            if !existing.smart_supported && candidate.smart_supported {
+                let saved_letters = existing.letters.clone();
+                let saved_idx = existing.disk_index;
+                let saved_cap = existing.capacity_bytes;
+                *existing = candidate;
+                existing.letters = saved_letters;
+                existing.disk_index = saved_idx;
+                if existing.capacity_bytes == 0 {
+                    existing.capacity_bytes = saved_cap;
+                }
+            }
+            return;
+        }
+    }
+    drives.push(candidate);
+}
+
+fn scan_raid_controllers(drives: &mut Vec<SmartDrive>) {
+    let mut synthetic_idx = 100u32;
+
+    for scsi_port in 0..16u32 {
+        let scsi_path = format!(r"\\.\Scsi{}:", scsi_port);
+        let Some(h) = open_device(&scsi_path, FILE_GENERIC_READ | FILE_GENERIC_WRITE) else {
+            continue;
+        };
+        let _guard = HandleGuard(h);
+
+        // 1) CSMI SAS/SATA RAID member drives (Intel RST / LSI / Marvell)
+        let phys = csmi_get_phy_targets(h);
+        for target in phys {
+            let ident = csmi_stp_read512(h, &target, 0, 1, 0, 0, 0, 0xEC);
+            let smart_data = csmi_stp_read512(h, &target, 0xD0, 1, 1, 0x4F, 0xC2, 0xB0);
+            let smart_thresh = csmi_stp_read512(h, &target, 0xD1, 1, 1, 0x4F, 0xC2, 0xB0);
+            if ident.is_none() && smart_data.is_none() {
+                continue;
+            }
+            let mut d = SmartDrive {
+                disk_index: synthetic_idx,
+                letters: vec![format!("RAID {}:{}", scsi_port, target.phy_id)],
+                model: format!("RAID Member (Scsi{}:Phy{})", scsi_port, target.phy_id),
+                firmware: "N/A".to_string(),
+                serial: "N/A".to_string(),
+                capacity_bytes: 0,
+                interface: "Serial ATA (CSMI RAID)".to_string(),
+                transfer_mode: "N/A".to_string(),
+                standard: "N/A".to_string(),
+                features: String::new(),
+                rotation: "HDD".to_string(),
+                is_nvme: false,
+                is_ssd: false,
+                health: HealthStatus::Unknown,
+                health_pct: None,
+                temp_c: None,
+                power_on_hours: None,
+                power_cycles: None,
+                host_reads_gb: None,
+                host_writes_gb: None,
+                smart_supported: false,
+                apm_supported: false,
+                apm_enabled: false,
+                apm_level: None,
+                aam_supported: false,
+                aam_enabled: false,
+                aam_level: None,
+                attributes: Vec::new(),
+            };
+            if apply_ata_sectors(ident, smart_data, smart_thresh, &mut d) {
+                synthetic_idx += 1;
+                merge_or_push_raid_drive(drives, d);
+            }
+        }
+
+        // 2) Intel RST / VMD NVMe Miniport Pass-Through (`IntelNvm`)
+        const SMART_CDW10: u32 = 0x007F_0002;
+        const IDENT_CDW10: u32 = 0x0000_0001;
+        let log_data = intel_vmd_nvme_admin_read(h, 0x02, SMART_CDW10, 0xFFFF_FFFF, 512)
+            .filter(|b| is_valid_nvme_smart_log(b))
+            .or_else(|| {
+                intel_vmd_nvme_admin_read(h, 0x02, SMART_CDW10, 0, 512)
+                    .filter(|b| is_valid_nvme_smart_log(b))
+            });
+        let id_data = intel_vmd_nvme_admin_read(h, 0x06, IDENT_CDW10, 0, 4096)
+            .filter(|b| is_valid_nvme_identify(b));
+        if log_data.is_some() || id_data.is_some() {
+            let mut d = SmartDrive {
+                disk_index: synthetic_idx,
+                letters: vec![format!("VMD Scsi{}", scsi_port)],
+                model: format!("NVMe (Scsi{})", scsi_port),
+                firmware: "N/A".to_string(),
+                serial: "N/A".to_string(),
+                capacity_bytes: 0,
+                interface: "NVM Express (Intel RST/VMD)".to_string(),
+                transfer_mode: "PCIe / NVMe".to_string(),
+                standard: "NVM Express".to_string(),
+                features: String::new(),
+                rotation: "SSD".to_string(),
+                is_nvme: true,
+                is_ssd: true,
+                health: HealthStatus::Unknown,
+                health_pct: None,
+                temp_c: None,
+                power_on_hours: None,
+                power_cycles: None,
+                host_reads_gb: None,
+                host_writes_gb: None,
+                smart_supported: false,
+                apm_supported: false,
+                apm_enabled: false,
+                apm_level: None,
+                aam_supported: false,
+                aam_enabled: false,
+                aam_level: None,
+                attributes: Vec::new(),
+            };
+            if apply_nvme_data(
+                id_data,
+                log_data,
+                Some("NVM Express (Intel RST/VMD)"),
+                &mut d,
+            ) {
+                synthetic_idx += 1;
+                merge_or_push_raid_drive(drives, d);
+            }
+        }
+    }
 }
 
 /// Localized S.M.A.R.T. attribute name (lang: 0=JA, 1=EN, 2=CS, 3=CT, 4=FR, 5=ES).
