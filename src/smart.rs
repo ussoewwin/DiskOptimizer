@@ -1,0 +1,1907 @@
+// Native Win32 S.M.A.R.T. and physical drive health engine (NVMe, SATA/ATA, USB SAT).
+#![allow(non_snake_case)]
+
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetLogicalDrives, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_D02C;
+const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
+const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
+
+const PROPERTY_STANDARD_QUERY: u32 = 0;
+const STORAGE_DEVICE_PROPERTY: u32 = 0;
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
+const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
+
+const PROTOCOL_TYPE_NVME: u32 = 3;
+const NVME_DATA_TYPE_IDENTIFY: u32 = 1;
+const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
+
+const ATA_FLAGS_DATA_IN: u16 = 0x02;
+const SCSI_IOCTL_DATA_IN: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HealthStatus {
+    Good,
+    Caution,
+    Bad,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttrStatus {
+    Normal,
+    Caution,
+    Bad,
+}
+
+#[derive(Clone, Debug)]
+pub struct SmartAttribute {
+    pub id: u8,
+    pub name: String,
+    pub current: Option<u8>,
+    pub worst: Option<u8>,
+    pub threshold: Option<u8>,
+    pub raw_value: u64,
+    pub raw_hex: String,
+    pub raw_display: String,
+    pub status: AttrStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct SmartDrive {
+    pub disk_index: u32,
+    pub letters: Vec<String>,
+    pub model: String,
+    pub firmware: String,
+    pub serial: String,
+    pub capacity_bytes: u64,
+    pub interface: String,
+    pub transfer_mode: String,
+    pub standard: String,
+    pub features: String,
+    pub rotation: String,
+    pub is_nvme: bool,
+    pub is_ssd: bool,
+    pub health: HealthStatus,
+    pub health_pct: Option<u8>,
+    pub temp_c: Option<i32>,
+    pub power_on_hours: Option<u64>,
+    pub power_cycles: Option<u64>,
+    pub host_reads_gb: Option<u64>,
+    pub host_writes_gb: Option<u64>,
+    pub smart_supported: bool,
+    pub attributes: Vec<SmartAttribute>,
+}
+
+impl SmartDrive {
+    pub fn letters_display(&self) -> String {
+        if self.letters.is_empty() {
+            format!("Disk {}", self.disk_index)
+        } else {
+            self.letters.join(" ")
+        }
+    }
+
+    pub fn capacity_display(&self) -> String {
+        let gb = self.capacity_bytes as f64 / 1_000_000_000.0;
+        if gb >= 1000.0 {
+            format!("{:.1} GB ({:.2} TB)", gb, gb / 1000.0)
+        } else if gb >= 1.0 {
+            format!("{:.1} GB", gb)
+        } else {
+            "N/A".to_string()
+        }
+    }
+}
+
+pub fn scan_async() -> Receiver<Vec<SmartDrive>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let list = enumerate_smart_drives();
+        let _ = tx.send(list);
+    });
+    rx
+}
+
+pub fn format_report(d: &SmartDrive) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Model          : {}\r\n", d.model));
+    out.push_str(&format!("Drive Letters  : {}\r\n", d.letters_display()));
+    out.push_str(&format!("Firmware       : {}\r\n", d.firmware));
+    out.push_str(&format!("Serial Number  : {}\r\n", d.serial));
+    out.push_str(&format!("Capacity       : {}\r\n", d.capacity_display()));
+    out.push_str(&format!("Interface      : {}\r\n", d.interface));
+    out.push_str(&format!("Transfer Mode  : {}\r\n", d.transfer_mode));
+    out.push_str(&format!("Standard       : {}\r\n", d.standard));
+    out.push_str(&format!("Rotation Rate  : {}\r\n", d.rotation));
+    if !d.features.is_empty() {
+        out.push_str(&format!("Features       : {}\r\n", d.features));
+    }
+    let health_str = match (d.health, d.health_pct) {
+        (HealthStatus::Good, Some(p)) => format!("Good ({}%)", p),
+        (HealthStatus::Good, None) => "Good".to_string(),
+        (HealthStatus::Caution, Some(p)) => format!("Caution ({}%)", p),
+        (HealthStatus::Caution, None) => "Caution".to_string(),
+        (HealthStatus::Bad, Some(p)) => format!("Bad ({}%)", p),
+        (HealthStatus::Bad, None) => "Bad".to_string(),
+        (HealthStatus::Unknown, _) => "Unknown".to_string(),
+    };
+    out.push_str(&format!("Health Status  : {}\r\n", health_str));
+    if let Some(t) = d.temp_c {
+        out.push_str(&format!("Temperature    : {} C\r\n", t));
+    }
+    if let Some(c) = d.power_cycles {
+        out.push_str(&format!("Power On Count : {} count\r\n", c));
+    }
+    if let Some(h) = d.power_on_hours {
+        out.push_str(&format!("Power On Hours : {} hours\r\n", h));
+    }
+    if let Some(r) = d.host_reads_gb {
+        out.push_str(&format!("Total Host Reads  : {} GB\r\n", r));
+    }
+    if let Some(w) = d.host_writes_gb {
+        out.push_str(&format!("Total Host Writes : {} GB\r\n", w));
+    }
+    if !d.attributes.is_empty() {
+        out.push_str("\r\n-- S.M.A.R.T. Attributes --\r\n");
+        if d.is_nvme {
+            out.push_str("ID  Attribute Name                             Raw Value\r\n");
+            for a in &d.attributes {
+                out.push_str(&format!(
+                    "{:02X}  {:<42} {}\r\n",
+                    a.id, a.name, a.raw_display
+                ));
+            }
+        } else {
+            out.push_str("ID  Cur Wor Thr  Raw Values       Attribute Name\r\n");
+            for a in &d.attributes {
+                out.push_str(&format!(
+                    "{:02X}  {:>3} {:>3} {:>3}  {:012X}     {}\r\n",
+                    a.id,
+                    a.current.unwrap_or(0),
+                    a.worst.unwrap_or(0),
+                    a.threshold.unwrap_or(0),
+                    a.raw_value,
+                    a.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_device(path: &str, access: u32) -> Option<HANDLE> {
+    let w = wide(path);
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Map physical disk index -> sorted list of logical drive letters ("C:", "D:", ...).
+fn map_letters_to_physical_disks() -> HashMap<u32, Vec<String>> {
+    #[repr(C)]
+    struct StorageDeviceNumber {
+        device_type: u32,
+        device_number: u32,
+        partition_number: u32,
+    }
+
+    let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let ch = (b'A' + i as u8) as char;
+        let path = format!(r"\\.\{}:", ch);
+        let Some(h) = open_device(&path, 0) else {
+            continue;
+        };
+        let _guard = HandleGuard(h);
+        let mut sdn = StorageDeviceNumber {
+            device_type: 0,
+            device_number: 0,
+            partition_number: 0,
+        };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                std::ptr::null(),
+                0,
+                &mut sdn as *mut _ as *mut _,
+                std::mem::size_of::<StorageDeviceNumber>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && sdn.device_type == 7 {
+            // FILE_DEVICE_DISK == 7
+            map.entry(sdn.device_number)
+                .or_default()
+                .push(format!("{}:", ch));
+        }
+    }
+    map
+}
+
+#[derive(Default)]
+struct BasicStorageDesc {
+    vendor: String,
+    product: String,
+    revision: String,
+    serial: String,
+    bus_type: u32,
+}
+
+fn read_cstr(buf: &[u8], offset: u32) -> String {
+    let off = offset as usize;
+    if off == 0 || off >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+fn query_basic_descriptor(h: HANDLE) -> Option<BasicStorageDesc> {
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut buf = vec![0u8; 4096];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const _,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            buf.as_mut_ptr() as *mut _,
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || returned < 40 {
+        return None;
+    }
+    let vendor_off = u32::from_le_bytes(buf[12..16].try_into().ok()?);
+    let product_off = u32::from_le_bytes(buf[16..20].try_into().ok()?);
+    let rev_off = u32::from_le_bytes(buf[20..24].try_into().ok()?);
+    let serial_off = u32::from_le_bytes(buf[24..28].try_into().ok()?);
+    let bus_type = u32::from_le_bytes(buf[28..32].try_into().ok()?);
+
+    Some(BasicStorageDesc {
+        vendor: read_cstr(&buf, vendor_off),
+        product: read_cstr(&buf, product_off),
+        revision: read_cstr(&buf, rev_off),
+        serial: read_cstr(&buf, serial_off),
+        bus_type,
+    })
+}
+
+fn query_disk_length(h: HANDLE) -> u64 {
+    let mut length: i64 = 0;
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            std::ptr::null(),
+            0,
+            &mut length as *mut _ as *mut _,
+            std::mem::size_of::<i64>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && length > 0 {
+        length as u64
+    } else {
+        0
+    }
+}
+
+fn query_is_ssd_seek_penalty(h: HANDLE) -> bool {
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+    #[repr(C)]
+    struct SeekPenaltyDesc {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+    }
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut desc = SeekPenaltyDesc {
+        version: 0,
+        size: 0,
+        incurs_seek_penalty: 0,
+    };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const _,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            &mut desc as *mut _ as *mut _,
+            std::mem::size_of::<SeekPenaltyDesc>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && returned as usize >= std::mem::size_of::<SeekPenaltyDesc>() {
+        desc.incurs_seek_penalty == 0
+    } else {
+        false
+    }
+}
+
+fn bus_type_name(bus: u32) -> &'static str {
+    match bus {
+        1 => "SCSI",
+        2 => "ATAPI",
+        3 => "ATA",
+        7 => "USB",
+        8 => "RAID",
+        10 => "SAS",
+        11 => "Serial ATA",
+        14 => "Virtual",
+        17 => "NVM Express",
+        18 => "SCM",
+        _ => "Unknown",
+    }
+}
+
+// ------------------------------------------------------------------ NVMe IOCTL
+
+#[repr(C)]
+struct StorageProtocolSpecificData {
+    protocol_type: u32,
+    data_type: u32,
+    protocol_data_request_value: u32,
+    protocol_data_request_sub_value: u32,
+    protocol_data_offset: u32,
+    protocol_data_length: u32,
+    fixed_protocol_return_data: u32,
+    protocol_data_request_sub_value2: u32,
+    protocol_data_request_sub_value3: u32,
+    protocol_data_request_sub_value4: u32,
+}
+
+#[repr(C)]
+struct StorageProtocolQueryHeader {
+    property_id: u32,
+    query_type: u32,
+    protocol_specific: StorageProtocolSpecificData,
+}
+
+fn nvme_protocol_query(
+    h: HANDLE,
+    property_id: u32,
+    data_type: u32,
+    req_value: u32,
+    req_sub_value: u32,
+    data_len: usize,
+) -> Option<Vec<u8>> {
+    // STORAGE_PROPERTY_QUERY (8 bytes header) + STORAGE_PROTOCOL_SPECIFIC_DATA (40 bytes) = 48 bytes
+    let header_size = std::mem::size_of::<StorageProtocolQueryHeader>();
+    let total_size = header_size + data_len;
+    let mut buf = vec![0u8; total_size];
+
+    let hdr = StorageProtocolQueryHeader {
+        property_id,
+        query_type: PROPERTY_STANDARD_QUERY,
+        protocol_specific: StorageProtocolSpecificData {
+            protocol_type: PROTOCOL_TYPE_NVME,
+            data_type,
+            protocol_data_request_value: req_value,
+            protocol_data_request_sub_value: req_sub_value,
+            protocol_data_offset: std::mem::size_of::<StorageProtocolSpecificData>() as u32,
+            protocol_data_length: data_len as u32,
+            fixed_protocol_return_data: 0,
+            protocol_data_request_sub_value2: 0,
+            protocol_data_request_sub_value3: 0,
+            protocol_data_request_sub_value4: 0,
+        },
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &hdr as *const _ as *const u8,
+            buf.as_mut_ptr(),
+            header_size,
+        );
+    }
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            buf.as_ptr() as *const _,
+            total_size as u32,
+            buf.as_mut_ptr() as *mut _,
+            total_size as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < header_size {
+        return None;
+    }
+
+    // Output starts with STORAGE_PROTOCOL_DATA_DESCRIPTOR:
+    // Version(4) + Size(4) + STORAGE_PROTOCOL_SPECIFIC_DATA(40) = 48 bytes
+    let desc_data_offset = u32::from_le_bytes(buf[24..28].try_into().ok()?) as usize;
+    let desc_data_len = u32::from_le_bytes(buf[28..32].try_into().ok()?) as usize;
+    // ProtocolDataOffset is relative to the start of ProtocolSpecificData (byte 8)
+    let payload_start = 8usize.saturating_add(desc_data_offset);
+    let payload_end = payload_start.saturating_add(desc_data_len);
+    if desc_data_len == 0 || payload_end > buf.len() {
+        return None;
+    }
+    Some(buf[payload_start..payload_end].to_vec())
+}
+
+fn query_nvme_identify(h: HANDLE) -> Option<Vec<u8>> {
+    nvme_protocol_query(
+        h,
+        STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY,
+        NVME_DATA_TYPE_IDENTIFY,
+        1, // NVME_IDENTIFY_CNS_CONTROLLER
+        0,
+        4096,
+    )
+    .or_else(|| {
+        nvme_protocol_query(
+            h,
+            STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY,
+            NVME_DATA_TYPE_IDENTIFY,
+            1,
+            0,
+            4096,
+        )
+    })
+}
+
+fn query_nvme_smart_log(h: HANDLE) -> Option<Vec<u8>> {
+    let attempts = [
+        (STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY, 0u32),
+        (STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY, 0xFFFF_FFFFu32),
+        (STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY, 0u32),
+        (STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY, 0xFFFF_FFFFu32),
+    ];
+    for (prop_id, sub_val) in attempts {
+        if let Some(data) = nvme_protocol_query(
+            h,
+            prop_id,
+            NVME_DATA_TYPE_LOG_PAGE,
+            0x02, // NVME_LOG_PAGE_HEALTH_INFO
+            sub_val,
+            512,
+        ) {
+            if data.len() >= 192 {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+fn le_u128(slice: &[u8]) -> u128 {
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&slice[..16]);
+    u128::from_le_bytes(arr)
+}
+
+fn clean_ascii(slice: &[u8]) -> String {
+    let s: String = slice
+        .iter()
+        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { ' ' })
+        .collect();
+    s.trim().to_string()
+}
+
+fn populate_nvme(h: HANDLE, drive: &mut SmartDrive) -> bool {
+    let id_data = query_nvme_identify(h);
+    let log_data = query_nvme_smart_log(h);
+    if id_data.is_none() && log_data.is_none() {
+        return false;
+    }
+    drive.is_nvme = true;
+    drive.is_ssd = true;
+    drive.interface = "NVM Express".to_string();
+    drive.rotation = "SSD".to_string();
+    drive.features = "S.M.A.R.T., TRIM, VolatileWriteCache".to_string();
+
+    if let Some(id) = id_data {
+        if id.len() >= 84 {
+            let serial = clean_ascii(&id[4..24]);
+            let model = clean_ascii(&id[24..64]);
+            let fw = clean_ascii(&id[64..72]);
+            if !serial.is_empty() {
+                drive.serial = serial;
+            }
+            if !model.is_empty() {
+                drive.model = model;
+            }
+            if !fw.is_empty() {
+                drive.firmware = fw;
+            }
+            let ver = u32::from_le_bytes(id[80..84].try_into().unwrap_or([0; 4]));
+            if ver > 0 {
+                let maj = (ver >> 16) & 0xFFFF;
+                let min = (ver >> 8) & 0xFF;
+                let ter = ver & 0xFF;
+                if ter > 0 {
+                    drive.standard = format!("NVM Express {}.{}.{}", maj, min, ter);
+                } else {
+                    drive.standard = format!("NVM Express {}.{}", maj, min);
+                }
+            } else {
+                drive.standard = "NVM Express".to_string();
+            }
+        }
+    } else if drive.standard.is_empty() {
+        drive.standard = "NVM Express".to_string();
+    }
+    if drive.transfer_mode.is_empty() || drive.transfer_mode == "N/A" {
+        drive.transfer_mode = "PCIe / NVMe".to_string();
+    }
+
+    if let Some(log) = log_data {
+        drive.smart_supported = true;
+        let crit_warn = log[0];
+        let temp_k = u16::from_le_bytes([log[1], log[2]]);
+        let temp_c = if temp_k >= 200 && temp_k <= 450 {
+            Some(temp_k as i32 - 273)
+        } else {
+            None
+        };
+        let avail_spare = log[3];
+        let spare_thresh = log[4];
+        let pct_used = log[5];
+        let data_read = le_u128(&log[32..48]);
+        let data_written = le_u128(&log[48..64]);
+        let host_read_cmds = le_u128(&log[64..80]);
+        let host_write_cmds = le_u128(&log[80..96]);
+        let busy_time = le_u128(&log[96..112]);
+        let power_cycles = le_u128(&log[112..128]);
+        let power_on_hours = le_u128(&log[128..144]);
+        let unsafe_shutdowns = le_u128(&log[144..160]);
+        let media_errors = le_u128(&log[160..176]);
+        let err_log_entries = le_u128(&log[176..192]);
+
+        let health_pct = 100u8.saturating_sub(pct_used);
+        drive.health_pct = Some(health_pct);
+        drive.temp_c = temp_c;
+        drive.power_cycles = Some(power_cycles as u64);
+        drive.power_on_hours = Some(power_on_hours as u64);
+        // 1 Data Unit = 1,000 * 512 bytes = 512,000 bytes; 1 GiB = 1,073,741,824 bytes
+        let read_gib = (data_read * 512_000) / 1_073_741_824;
+        let write_gib = (data_written * 512_000) / 1_073_741_824;
+        drive.host_reads_gb = Some(read_gib as u64);
+        drive.host_writes_gb = Some(write_gib as u64);
+
+        drive.health = if crit_warn != 0 || avail_spare < spare_thresh || health_pct == 0 {
+            HealthStatus::Bad
+        } else if health_pct <= 10 || media_errors > 0 {
+            HealthStatus::Caution
+        } else {
+            HealthStatus::Good
+        };
+
+        let mut attrs = Vec::with_capacity(24);
+        attrs.push(SmartAttribute {
+            id: 0x01,
+            name: attr_name(1, true, 0x01).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: crit_warn as u64,
+            raw_hex: format!("{:016X}", crit_warn),
+            raw_display: format!("0x{:02X}", crit_warn),
+            status: if crit_warn != 0 { AttrStatus::Bad } else { AttrStatus::Normal },
+        });
+        attrs.push(SmartAttribute {
+            id: 0x02,
+            name: attr_name(1, true, 0x02).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: temp_k as u64,
+            raw_hex: format!("{:016X}", temp_k),
+            raw_display: match temp_c {
+                Some(c) => format!("{} °C ({} K)", c, temp_k),
+                None => format!("{} K", temp_k),
+            },
+            status: match temp_c {
+                Some(c) if c >= 70 => AttrStatus::Bad,
+                Some(c) if c >= 55 => AttrStatus::Caution,
+                _ => AttrStatus::Normal,
+            },
+        });
+        attrs.push(SmartAttribute {
+            id: 0x03,
+            name: attr_name(1, true, 0x03).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: avail_spare as u64,
+            raw_hex: format!("{:016X}", avail_spare),
+            raw_display: format!("{}%", avail_spare),
+            status: if avail_spare < spare_thresh {
+                AttrStatus::Bad
+            } else if avail_spare <= spare_thresh.saturating_add(10) {
+                AttrStatus::Caution
+            } else {
+                AttrStatus::Normal
+            },
+        });
+        attrs.push(SmartAttribute {
+            id: 0x04,
+            name: attr_name(1, true, 0x04).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: spare_thresh as u64,
+            raw_hex: format!("{:016X}", spare_thresh),
+            raw_display: format!("{}%", spare_thresh),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x05,
+            name: attr_name(1, true, 0x05).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: pct_used as u64,
+            raw_hex: format!("{:016X}", pct_used),
+            raw_display: format!("{}%", pct_used),
+            status: if pct_used >= 100 {
+                AttrStatus::Bad
+            } else if pct_used >= 90 {
+                AttrStatus::Caution
+            } else {
+                AttrStatus::Normal
+            },
+        });
+        attrs.push(SmartAttribute {
+            id: 0x06,
+            name: attr_name(1, true, 0x06).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: data_read as u64,
+            raw_hex: format!("{:016X}", data_read),
+            raw_display: format!(
+                "{} ({} GB)",
+                fmt_u128_commas(data_read),
+                fmt_u128_commas(read_gib)
+            ),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x07,
+            name: attr_name(1, true, 0x07).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: data_written as u64,
+            raw_hex: format!("{:016X}", data_written),
+            raw_display: format!(
+                "{} ({} GB)",
+                fmt_u128_commas(data_written),
+                fmt_u128_commas(write_gib)
+            ),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x08,
+            name: attr_name(1, true, 0x08).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: host_read_cmds as u64,
+            raw_hex: format!("{:016X}", host_read_cmds),
+            raw_display: fmt_u128_commas(host_read_cmds),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x09,
+            name: attr_name(1, true, 0x09).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: host_write_cmds as u64,
+            raw_hex: format!("{:016X}", host_write_cmds),
+            raw_display: fmt_u128_commas(host_write_cmds),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0A,
+            name: attr_name(1, true, 0x0A).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: busy_time as u64,
+            raw_hex: format!("{:016X}", busy_time),
+            raw_display: format!("{} min", fmt_u128_commas(busy_time)),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0B,
+            name: attr_name(1, true, 0x0B).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: power_cycles as u64,
+            raw_hex: format!("{:016X}", power_cycles),
+            raw_display: fmt_u128_commas(power_cycles),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0C,
+            name: attr_name(1, true, 0x0C).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: power_on_hours as u64,
+            raw_hex: format!("{:016X}", power_on_hours),
+            raw_display: format!("{} h", fmt_u128_commas(power_on_hours)),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0D,
+            name: attr_name(1, true, 0x0D).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: unsafe_shutdowns as u64,
+            raw_hex: format!("{:016X}", unsafe_shutdowns),
+            raw_display: fmt_u128_commas(unsafe_shutdowns),
+            status: AttrStatus::Normal,
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0E,
+            name: attr_name(1, true, 0x0E).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: media_errors as u64,
+            raw_hex: format!("{:016X}", media_errors),
+            raw_display: fmt_u128_commas(media_errors),
+            status: if media_errors > 0 {
+                AttrStatus::Caution
+            } else {
+                AttrStatus::Normal
+            },
+        });
+        attrs.push(SmartAttribute {
+            id: 0x0F,
+            name: attr_name(1, true, 0x0F).to_string(),
+            current: None,
+            worst: None,
+            threshold: None,
+            raw_value: err_log_entries as u64,
+            raw_hex: format!("{:016X}", err_log_entries),
+            raw_display: fmt_u128_commas(err_log_entries),
+            status: AttrStatus::Normal,
+        });
+
+        // NVMe 1.2+ extended health fields
+        if log.len() >= 200 {
+            let warn_time = u32::from_le_bytes(log[192..196].try_into().unwrap_or([0; 4])) as u64;
+            let crit_time = u32::from_le_bytes(log[196..200].try_into().unwrap_or([0; 4])) as u64;
+            attrs.push(SmartAttribute {
+                id: 0x10,
+                name: attr_name(1, true, 0x10).to_string(),
+                current: None,
+                worst: None,
+                threshold: None,
+                raw_value: warn_time,
+                raw_hex: format!("{:016X}", warn_time),
+                raw_display: format!("{} min", fmt_u128_commas(warn_time as u128)),
+                status: AttrStatus::Normal,
+            });
+            attrs.push(SmartAttribute {
+                id: 0x11,
+                name: attr_name(1, true, 0x11).to_string(),
+                current: None,
+                worst: None,
+                threshold: None,
+                raw_value: crit_time,
+                raw_hex: format!("{:016X}", crit_time),
+                raw_display: format!("{} min", fmt_u128_commas(crit_time as u128)),
+                status: if crit_time > 0 { AttrStatus::Caution } else { AttrStatus::Normal },
+            });
+        }
+        if log.len() >= 216 {
+            for s in 0..8usize {
+                let off = 200 + s * 2;
+                let k = u16::from_le_bytes([log[off], log[off + 1]]);
+                if k > 0 {
+                    let id = 0x12 + s as u8;
+                    let c = k as i32 - 273;
+                    attrs.push(SmartAttribute {
+                        id,
+                        name: attr_name(1, true, id).to_string(),
+                        current: None,
+                        worst: None,
+                        threshold: None,
+                        raw_value: k as u64,
+                        raw_hex: format!("{:016X}", k),
+                        raw_display: format!("{} °C ({} K)", c, k),
+                        status: if c >= 70 {
+                            AttrStatus::Bad
+                        } else if c >= 55 {
+                            AttrStatus::Caution
+                        } else {
+                            AttrStatus::Normal
+                        },
+                    });
+                }
+            }
+        }
+        if log.len() >= 232 {
+            let tm1_cnt = u32::from_le_bytes(log[216..220].try_into().unwrap_or([0; 4])) as u64;
+            let tm2_cnt = u32::from_le_bytes(log[220..224].try_into().unwrap_or([0; 4])) as u64;
+            let tm1_sec = u32::from_le_bytes(log[224..228].try_into().unwrap_or([0; 4])) as u64;
+            let tm2_sec = u32::from_le_bytes(log[228..232].try_into().unwrap_or([0; 4])) as u64;
+            for (id, val) in [(0x1A, tm1_cnt), (0x1B, tm2_cnt), (0x1C, tm1_sec), (0x1D, tm2_sec)] {
+                attrs.push(SmartAttribute {
+                    id,
+                    name: attr_name(1, true, id).to_string(),
+                    current: None,
+                    worst: None,
+                    threshold: None,
+                    raw_value: val,
+                    raw_hex: format!("{:016X}", val),
+                    raw_display: fmt_u128_commas(val as u128),
+                    status: AttrStatus::Normal,
+                });
+            }
+        }
+
+        drive.attributes = attrs;
+    }
+
+    true
+}
+
+// ------------------------------------------------------------------ ATA / SATA / SAT
+
+#[repr(C)]
+struct AtaPassThroughEx {
+    length: u16,
+    ata_flags: u16,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    reserved_as_uchar: u8,
+    data_transfer_length: u32,
+    time_out_value: u32,
+    reserved_as_ulong: u32,
+    data_buffer_offset: usize,
+    previous_task_file: [u8; 8],
+    current_task_file: [u8; 8],
+}
+
+fn ata_pass_through_read512(
+    h: HANDLE,
+    features: u8,
+    sector_count: u8,
+    lba_low: u8,
+    lba_mid: u8,
+    lba_high: u8,
+    command: u8,
+) -> Option<[u8; 512]> {
+    let hdr_size = std::mem::size_of::<AtaPassThroughEx>();
+    let total = hdr_size + 512;
+    let mut buf = vec![0u8; total];
+
+    let mut hdr = AtaPassThroughEx {
+        length: hdr_size as u16,
+        ata_flags: ATA_FLAGS_DATA_IN,
+        path_id: 0,
+        target_id: 0,
+        lun: 0,
+        reserved_as_uchar: 0,
+        data_transfer_length: 512,
+        time_out_value: 5,
+        reserved_as_ulong: 0,
+        data_buffer_offset: hdr_size,
+        previous_task_file: [0; 8],
+        current_task_file: [0; 8],
+    };
+    hdr.current_task_file[0] = features;
+    hdr.current_task_file[1] = sector_count;
+    hdr.current_task_file[2] = lba_low;
+    hdr.current_task_file[3] = lba_mid;
+    hdr.current_task_file[4] = lba_high;
+    hdr.current_task_file[5] = 0xA0; // device
+    hdr.current_task_file[6] = command;
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &hdr as *const _ as *const u8,
+            buf.as_mut_ptr(),
+            hdr_size,
+        );
+    }
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_ATA_PASS_THROUGH,
+            buf.as_ptr() as *const _,
+            total as u32,
+            buf.as_mut_ptr() as *mut _,
+            total as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < total {
+        return None;
+    }
+    let mut out = [0u8; 512];
+    out.copy_from_slice(&buf[hdr_size..hdr_size + 512]);
+    Some(out)
+}
+
+#[repr(C, packed)]
+struct IdeRegs {
+    features: u8,
+    sector_count: u8,
+    sector_number: u8,
+    cyl_low: u8,
+    cyl_high: u8,
+    drive_head: u8,
+    command: u8,
+    reserved: u8,
+}
+
+#[repr(C, packed)]
+struct SendCmdInParams {
+    buffer_size: u32,
+    ir_drive_regs: IdeRegs,
+    drive_number: u8,
+    reserved: [u8; 3],
+    dw_reserved: [u32; 4],
+    buffer: [u8; 1],
+}
+
+fn smart_rcv_drive_data_512(
+    h: HANDLE,
+    disk_index: u32,
+    features: u8,
+    lba_mid: u8,
+    lba_high: u8,
+    command: u8,
+) -> Option<[u8; 512]> {
+    let in_params = SendCmdInParams {
+        buffer_size: 512,
+        ir_drive_regs: IdeRegs {
+            features,
+            sector_count: 1,
+            sector_number: 1,
+            cyl_low: lba_mid,
+            cyl_high: lba_high,
+            drive_head: 0xA0,
+            command,
+            reserved: 0,
+        },
+        drive_number: disk_index as u8,
+        reserved: [0; 3],
+        dw_reserved: [0; 4],
+        buffer: [0],
+    };
+    // SENDCMDOUTPARAMS = cBufferSize(4) + DRIVERSTATUS(12) + bBuffer(512) = 528 bytes
+    let mut out_buf = [0u8; 16 + 512];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            SMART_RCV_DRIVE_DATA,
+            &in_params as *const _ as *const _,
+            (std::mem::size_of::<SendCmdInParams>() - 1) as u32,
+            out_buf.as_mut_ptr() as *mut _,
+            out_buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < 16 + 512 {
+        return None;
+    }
+    let mut out = [0u8; 512];
+    out.copy_from_slice(&out_buf[16..16 + 512]);
+    Some(out)
+}
+
+#[repr(C)]
+struct ScsiPassThroughDirect {
+    length: u16,
+    scsi_status: u8,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    cdb_length: u8,
+    sense_info_length: u8,
+    data_in: u8,
+    data_transfer_length: u32,
+    time_out_value: u32,
+    data_buffer: *mut std::ffi::c_void,
+    sense_info_offset: u32,
+    cdb: [u8; 16],
+}
+
+#[repr(C)]
+struct ScsiPassThroughDirectWithSense {
+    sptd: ScsiPassThroughDirect,
+    sense: [u8; 32],
+}
+
+fn sat16_read512(
+    h: HANDLE,
+    features: u8,
+    sector_count: u8,
+    lba_low: u8,
+    lba_mid: u8,
+    lba_high: u8,
+    command: u8,
+) -> Option<[u8; 512]> {
+    let mut data = [0u8; 512];
+    let mut req = ScsiPassThroughDirectWithSense {
+        sptd: ScsiPassThroughDirect {
+            length: std::mem::size_of::<ScsiPassThroughDirect>() as u16,
+            scsi_status: 0,
+            path_id: 0,
+            target_id: 0,
+            lun: 0,
+            cdb_length: 16,
+            sense_info_length: 32,
+            data_in: SCSI_IOCTL_DATA_IN,
+            data_transfer_length: 512,
+            time_out_value: 5,
+            data_buffer: data.as_mut_ptr() as *mut _,
+            sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
+            cdb: [0; 16],
+        },
+        sense: [0; 32],
+    };
+    // SAT ATA PASS-THROUGH (16)
+    req.sptd.cdb[0] = 0x85;
+    req.sptd.cdb[1] = 4 << 1; // PIO Data-In
+    req.sptd.cdb[2] = 0x0E; // T_DIR=1 (from device), BYT_BLOK=1, T_LENGTH=2 (sector count)
+    req.sptd.cdb[4] = features;
+    req.sptd.cdb[6] = sector_count;
+    req.sptd.cdb[8] = lba_low;
+    req.sptd.cdb[10] = lba_mid;
+    req.sptd.cdb[12] = lba_high;
+    req.sptd.cdb[13] = 0xA0;
+    req.sptd.cdb[14] = command;
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_SCSI_PASS_THROUGH_DIRECT,
+            &mut req as *mut _ as *mut _,
+            std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+            &mut req as *mut _ as *mut _,
+            std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || req.sptd.scsi_status != 0 {
+        return None;
+    }
+    if data.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(data)
+}
+
+fn ata_read_sector(
+    h: HANDLE,
+    disk_index: u32,
+    is_usb: bool,
+    features: u8,
+    sector_count: u8,
+    lba_low: u8,
+    lba_mid: u8,
+    lba_high: u8,
+    command: u8,
+) -> Option<[u8; 512]> {
+    if is_usb {
+        sat16_read512(h, features, sector_count, lba_low, lba_mid, lba_high, command)
+            .or_else(|| {
+                ata_pass_through_read512(
+                    h,
+                    features,
+                    sector_count,
+                    lba_low,
+                    lba_mid,
+                    lba_high,
+                    command,
+                )
+            })
+    } else {
+        ata_pass_through_read512(
+            h,
+            features,
+            sector_count,
+            lba_low,
+            lba_mid,
+            lba_high,
+            command,
+        )
+        .or_else(|| smart_rcv_drive_data_512(h, disk_index, features, lba_mid, lba_high, command))
+        .or_else(|| sat16_read512(h, features, sector_count, lba_low, lba_mid, lba_high, command))
+    }
+}
+
+fn ata_word(buf: &[u8; 512], word_idx: usize) -> u16 {
+    let i = word_idx * 2;
+    u16::from_le_bytes([buf[i], buf[i + 1]])
+}
+
+fn ata_string(buf: &[u8; 512], start_word: usize, word_count: usize) -> String {
+    let mut bytes = Vec::with_capacity(word_count * 2);
+    for w in start_word..(start_word + word_count) {
+        let i = w * 2;
+        bytes.push(buf[i + 1]);
+        bytes.push(buf[i]);
+    }
+    clean_ascii(&bytes)
+}
+
+fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive) -> bool {
+    let ident = ata_read_sector(h, disk_index, is_usb, 0, 1, 0, 0, 0, 0xEC);
+    let smart_data = ata_read_sector(h, disk_index, is_usb, 0xD0, 1, 1, 0x4F, 0xC2, 0xB0);
+    let smart_thresh = ata_read_sector(h, disk_index, is_usb, 0xD1, 1, 1, 0x4F, 0xC2, 0xB0);
+
+    if ident.is_none() && smart_data.is_none() {
+        return false;
+    }
+
+    if let Some(id) = ident {
+        let serial = ata_string(&id, 10, 10);
+        let fw = ata_string(&id, 23, 4);
+        let model = ata_string(&id, 27, 20);
+        if !serial.is_empty() {
+            drive.serial = serial;
+        }
+        if !fw.is_empty() {
+            drive.firmware = fw;
+        }
+        if !model.is_empty() {
+            drive.model = model;
+        }
+
+        // SATA transfer mode
+        let sata_cap = ata_word(&id, 76);
+        let sata_cur = ata_word(&id, 77);
+        let max_mode = if (sata_cap & (1 << 3)) != 0 {
+            "SATA/600"
+        } else if (sata_cap & (1 << 2)) != 0 {
+            "SATA/300"
+        } else if (sata_cap & (1 << 1)) != 0 {
+            "SATA/150"
+        } else {
+            ""
+        };
+        let cur_mode = match (sata_cur >> 1) & 0x07 {
+            3 => "SATA/600",
+            2 => "SATA/300",
+            1 => "SATA/150",
+            _ => max_mode,
+        };
+        if !max_mode.is_empty() {
+            drive.transfer_mode = format!("{} | {}", cur_mode, max_mode);
+        }
+
+        // ATA standard
+        let major = ata_word(&id, 80);
+        drive.standard = if (major & (1 << 11)) != 0 {
+            "ACS-4".to_string()
+        } else if (major & (1 << 10)) != 0 {
+            "ACS-3".to_string()
+        } else if (major & (1 << 9)) != 0 {
+            "ACS-2".to_string()
+        } else if (major & (1 << 8)) != 0 {
+            "ATA8-ACS".to_string()
+        } else if (major & (1 << 7)) != 0 {
+            "ATA/ATAPI-7".to_string()
+        } else {
+            "ATA".to_string()
+        };
+
+        // Rotation rate (word 217)
+        let rpm = ata_word(&id, 217);
+        if rpm == 1 {
+            drive.is_ssd = true;
+            drive.rotation = "SSD".to_string();
+        } else if rpm >= 1000 && rpm != 0xFFFF {
+            drive.is_ssd = false;
+            drive.rotation = format!("{} RPM", rpm);
+        }
+
+        // Features
+        let mut feats = Vec::new();
+        if (ata_word(&id, 82) & 1) != 0 {
+            feats.push("S.M.A.R.T.");
+        }
+        if (ata_word(&id, 76) & (1 << 8)) != 0 {
+            feats.push("NCQ");
+        }
+        if (ata_word(&id, 169) & 1) != 0 {
+            feats.push("TRIM");
+        }
+        if (ata_word(&id, 83) & (1 << 3)) != 0 {
+            feats.push("APM");
+        }
+        if !feats.is_empty() {
+            drive.features = feats.join(", ");
+        }
+    }
+
+    if let Some(sd) = smart_data {
+        let mut thresh_map: HashMap<u8, u8> = HashMap::new();
+        if let Some(th) = smart_thresh {
+            for i in 0..30 {
+                let off = 2 + i * 12;
+                let id = th[off];
+                if id != 0 {
+                    thresh_map.insert(id, th[off + 1]);
+                }
+            }
+        }
+
+        let mut attrs = Vec::new();
+        let mut has_bad = false;
+        let mut has_caution = false;
+
+        for i in 0..30 {
+            let off = 2 + i * 12;
+            let id = sd[off];
+            if id == 0 {
+                continue;
+            }
+            let current = sd[off + 3];
+            let worst = sd[off + 4];
+            let raw = u64::from_le_bytes([
+                sd[off + 5],
+                sd[off + 6],
+                sd[off + 7],
+                sd[off + 8],
+                sd[off + 9],
+                sd[off + 10],
+                0,
+                0,
+            ]);
+            let threshold = thresh_map.get(&id).copied().unwrap_or(0);
+
+            // Key summary extraction
+            match id {
+                0x09 => {
+                    drive.power_on_hours = Some(raw & 0xFFFF_FFFF);
+                }
+                0x0C => {
+                    drive.power_cycles = Some(raw & 0xFFFF_FFFF);
+                }
+                0xC2 => {
+                    let t = (raw & 0xFF) as i32;
+                    if (0..=110).contains(&t) {
+                        drive.temp_c = Some(t);
+                    }
+                }
+                0xBE if drive.temp_c.is_none() => {
+                    let t = (raw & 0xFF) as i32;
+                    if (0..=110).contains(&t) {
+                        drive.temp_c = Some(t);
+                    }
+                }
+                0xE7 | 0xE9 if drive.is_ssd && drive.health_pct.is_none() => {
+                    if current <= 100 {
+                        drive.health_pct = Some(current);
+                    }
+                }
+                _ => {}
+            }
+
+            let status = if threshold > 0 && current <= threshold {
+                has_bad = true;
+                AttrStatus::Bad
+            } else if matches!(id, 0x05 | 0xC5 | 0xC6) && raw > 0 {
+                has_caution = true;
+                AttrStatus::Caution
+            } else {
+                AttrStatus::Normal
+            };
+
+            attrs.push(SmartAttribute {
+                id,
+                name: ata_attr_name(id).to_string(),
+                current: Some(current),
+                worst: Some(worst),
+                threshold: Some(threshold),
+                raw_value: raw,
+                raw_hex: format!("{:012X}", raw),
+                raw_display: format!("{:012X}", raw),
+                status,
+            });
+        }
+
+        if !attrs.is_empty() {
+            drive.smart_supported = true;
+            drive.attributes = attrs;
+            drive.health = if has_bad {
+                HealthStatus::Bad
+            } else if has_caution {
+                HealthStatus::Caution
+            } else {
+                HealthStatus::Good
+            };
+        }
+    }
+
+    true
+}
+
+fn ata_attr_name(id: u8) -> &'static str {
+    match id {
+        0x01 => "Read Error Rate",
+        0x02 => "Throughput Performance",
+        0x03 => "Spin-Up Time",
+        0x04 => "Start/Stop Count",
+        0x05 => "Reallocated Sectors Count",
+        0x07 => "Seek Error Rate",
+        0x08 => "Seek Time Performance",
+        0x09 => "Power-On Hours",
+        0x0A => "Spin Retry Count",
+        0x0B => "Recalibration Retries",
+        0x0C => "Power Cycle Count",
+        0x0D => "Soft Read Error Rate",
+        0xAA => "Available Reserved Space",
+        0xAB => "SSD Program Fail Count",
+        0xAC => "SSD Erase Fail Count",
+        0xAD => "SSD Wear Leveling Count",
+        0xAE => "Unexpected Power Loss Count",
+        0xB1 => "Wear Range Delta",
+        0xB3 => "Used Reserved Block Count",
+        0xB4 => "Unused Reserved Block Count",
+        0xB5 => "Program Fail Count Total",
+        0xB6 => "Erase Fail Count",
+        0xB7 => "SATA Downshift Error Count",
+        0xB8 => "End-to-End Error",
+        0xBB => "Reported Uncorrectable Errors",
+        0xBC => "Command Timeout",
+        0xBD => "High Fly Writes",
+        0xBE => "Airflow Temperature",
+        0xBF => "G-Sense Error Rate",
+        0xC0 => "Power-Off Retract Count",
+        0xC1 => "Load/Unload Cycle Count",
+        0xC2 => "Temperature",
+        0xC3 => "Hardware ECC Recovered",
+        0xC4 => "Reallocation Event Count",
+        0xC5 => "Current Pending Sector Count",
+        0xC6 => "Uncorrectable Sector Count",
+        0xC7 => "UltraDMA CRC Error Count",
+        0xC8 => "Multi-Zone Error Rate",
+        0xCA => "Percent Lifetime Remaining",
+        0xDC => "Disk Shift",
+        0xDE => "Loaded Hours",
+        0xDF => "Load/Unload Retry Count",
+        0xE1 => "Load/Unload Cycle Count",
+        0xE6 => "Drive Life Protection Status",
+        0xE7 => "SSD Life Left",
+        0xE8 => "Available Reserved Space",
+        0xE9 => "Media Wearout Indicator",
+        0xEA => "Average Erase Count",
+        0xEB => "Good Block Count",
+        0xF0 => "Head Flying Hours",
+        0xF1 => "Total Host Writes",
+        0xF2 => "Total Host Reads",
+        0xF9 => "NAND Writes",
+        0xFA => "Read Error Retry Rate",
+        0xFE => "Free Fall Protection",
+        _ => "Vendor Specific",
+    }
+}
+
+fn fmt_u128_commas(n: u128) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
+    let letter_map = map_letters_to_physical_disks();
+    let mut drives = Vec::new();
+
+    for disk_index in 0..32u32 {
+        let dev_path = format!(r"\\.\PhysicalDrive{}", disk_index);
+        let Some(h) = open_device(&dev_path, FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+            .or_else(|| open_device(&dev_path, FILE_GENERIC_READ))
+            .or_else(|| open_device(&dev_path, 0))
+        else {
+            continue;
+        };
+        let _guard = HandleGuard(h);
+
+        let desc = query_basic_descriptor(h).unwrap_or_default();
+        // Skip virtual / file-backed disks (BusTypeVirtual = 14, BusTypeFileBackedVirtual = 15)
+        if desc.bus_type == 14 || desc.bus_type == 15 {
+            continue;
+        }
+        let capacity_bytes = query_disk_length(h);
+        if capacity_bytes == 0 && desc.product.is_empty() {
+            continue;
+        }
+
+        let is_ssd = desc.bus_type == 17 || query_is_ssd_seek_penalty(h);
+        let default_model = if !desc.vendor.is_empty()
+            && !desc.product.is_empty()
+            && !desc.product.to_ascii_lowercase().starts_with(&desc.vendor.to_ascii_lowercase())
+        {
+            format!("{} {}", desc.vendor, desc.product)
+        } else if !desc.product.is_empty() {
+            desc.product.clone()
+        } else {
+            format!("PhysicalDrive{}", disk_index)
+        };
+
+        let mut drive = SmartDrive {
+            disk_index,
+            letters: letter_map.get(&disk_index).cloned().unwrap_or_default(),
+            model: default_model,
+            firmware: if desc.revision.is_empty() {
+                "N/A".to_string()
+            } else {
+                desc.revision.clone()
+            },
+            serial: if desc.serial.is_empty() {
+                "N/A".to_string()
+            } else {
+                desc.serial.clone()
+            },
+            capacity_bytes,
+            interface: bus_type_name(desc.bus_type).to_string(),
+            transfer_mode: "N/A".to_string(),
+            standard: "N/A".to_string(),
+            features: String::new(),
+            rotation: if is_ssd {
+                "SSD".to_string()
+            } else {
+                "HDD".to_string()
+            },
+            is_nvme: desc.bus_type == 17,
+            is_ssd,
+            health: HealthStatus::Unknown,
+            health_pct: None,
+            temp_c: None,
+            power_on_hours: None,
+            power_cycles: None,
+            host_reads_gb: None,
+            host_writes_gb: None,
+            smart_supported: false,
+            attributes: Vec::new(),
+        };
+
+        if desc.bus_type == 17 {
+            populate_nvme(h, &mut drive);
+        } else {
+            let is_usb = desc.bus_type == 7;
+            if !populate_ata(h, disk_index, is_usb, &mut drive) {
+                // Fallback: some NVMe drives behind RAID/storage controllers still respond to NVMe query
+                populate_nvme(h, &mut drive);
+            }
+        }
+
+        drives.push(drive);
+    }
+
+    drives.sort_by(|a, b| {
+        let ka = a.letters.first().map(|s| s.as_str()).unwrap_or("~");
+        let kb = b.letters.first().map(|s| s.as_str()).unwrap_or("~");
+        ka.cmp(kb).then_with(|| a.disk_index.cmp(&b.disk_index))
+    });
+
+    drives
+}
+
+/// Localized S.M.A.R.T. attribute name (lang: 0=JA, 1=EN, 2=CS, 3=CT, 4=FR, 5=ES).
+pub fn attr_name(lang: usize, is_nvme: bool, id: u8) -> &'static str {
+    if is_nvme {
+        nvme_attr_name_localized(lang, id)
+    } else {
+        ata_attr_name_localized(lang, id)
+    }
+}
+
+fn nvme_attr_name_localized(lang: usize, id: u8) -> &'static str {
+    match lang {
+        0 => match id {
+            0x01 => "危険警告",
+            0x02 => "総合温度",
+            0x03 => "予備領域残量",
+            0x04 => "予備領域しきい値",
+            0x05 => "使用率",
+            0x06 => "総読み込み量 (ホスト)",
+            0x07 => "総書き込み量 (ホスト)",
+            0x08 => "リードコマンド数 (ホスト)",
+            0x09 => "ライトコマンド数 (ホスト)",
+            0x0A => "コントローラービジー時間",
+            0x0B => "電源投入回数",
+            0x0C => "使用時間",
+            0x0D => "アンセーフシャットダウン回数",
+            0x0E => "データエラー回数",
+            0x0F => "エラーログエントリー数",
+            0x10 => "警告 (ワーニング) 温度超過時間",
+            0x11 => "警告 (クリティカル) 温度超過時間",
+            0x12 => "温度センサー1",
+            0x13 => "温度センサー2",
+            0x14 => "温度センサー3",
+            0x15 => "温度センサー4",
+            0x16 => "温度センサー5",
+            0x17 => "温度センサー6",
+            0x18 => "温度センサー7",
+            0x19 => "温度センサー8",
+            0x1A => "設定温度1超過回数",
+            0x1B => "設定温度2超過回数",
+            0x1C => "設定温度1超過時間",
+            0x1D => "設定温度2超過時間",
+            _ => "ベンダー固有",
+        },
+        2 => match id {
+            0x01 => "严重警告",
+            0x02 => "综合温度",
+            0x03 => "可用备用空间",
+            0x04 => "可用备用空间阈值",
+            0x05 => "已用寿命百分比",
+            0x06 => "主机总读取量",
+            0x07 => "主机总写入量",
+            0x08 => "主机读取命令数",
+            0x09 => "主机写入命令数",
+            0x0A => "控制器繁忙时间",
+            0x0B => "通电次数",
+            0x0C => "通电时间",
+            0x0D => "不安全关机次数",
+            0x0E => "介质与数据完整性错误",
+            0x0F => "错误信息日志项数",
+            0x10 => "警告温度超时时间",
+            0x11 => "临界温度超时时间",
+            0x12 => "温度传感器 1",
+            0x13 => "温度传感器 2",
+            0x14 => "温度传感器 3",
+            0x15 => "温度传感器 4",
+            0x16 => "温度传感器 5",
+            0x17 => "温度传感器 6",
+            0x18 => "温度传感器 7",
+            0x19 => "温度传感器 8",
+            0x1A => "温控温度1触发次数",
+            0x1B => "温控温度2触发次数",
+            0x1C => "温控温度1累计时间",
+            0x1D => "温控温度2累计时间",
+            _ => "厂商特定",
+        },
+        3 => match id {
+            0x01 => "嚴重警告",
+            0x02 => "綜合溫度",
+            0x03 => "可用備用空間",
+            0x04 => "可用備用空間臨界值",
+            0x05 => "已用百分比",
+            0x06 => "總計讀取 (主機)",
+            0x07 => "總計寫入 (主機)",
+            0x08 => "主機讀取命令數",
+            0x09 => "主機寫入命令數",
+            0x0A => "控制器忙碌時間",
+            0x0B => "已用次數",
+            0x0C => "已用時間",
+            0x0D => "不安全關機次數",
+            0x0E => "媒體與資料完整性錯誤",
+            0x0F => "錯誤資訊日誌項數",
+            0x10 => "警告溫度超時時間",
+            0x11 => "臨界溫度超時時間",
+            0x12 => "溫度感測器 1",
+            0x13 => "溫度感測器 2",
+            0x14 => "溫度感測器 3",
+            0x15 => "溫度感測器 4",
+            0x16 => "溫度感測器 5",
+            0x17 => "溫度感測器 6",
+            0x18 => "溫度感測器 7",
+            0x19 => "溫度感測器 8",
+            0x1A => "溫控溫度1觸發次數",
+            0x1B => "溫控溫度2觸發次數",
+            0x1C => "溫控溫度1累計時間",
+            0x1D => "溫控溫度2累計時間",
+            _ => "廠商特定",
+        },
+        4 => match id {
+            0x01 => "Avertissement critique",
+            0x02 => "Température composite",
+            0x03 => "Espace de réserve disponible",
+            0x04 => "Seuil d'espace de réserve",
+            0x05 => "Pourcentage utilisé",
+            0x06 => "Unités de données lues",
+            0x07 => "Unités de données écrites",
+            0x08 => "Commandes de lecture hôte",
+            0x09 => "Commandes d'écriture hôte",
+            0x0A => "Temps d'occupation du contrôleur",
+            0x0B => "Cycles d'alimentation",
+            0x0C => "Heures de fonctionnement",
+            0x0D => "Arrêts non sécurisés",
+            0x0E => "Erreurs d'intégrité média/données",
+            0x0F => "Entrées du journal d'erreurs",
+            0x10 => "Temps en température d'avertissement",
+            0x11 => "Temps en température critique",
+            0x12 => "Capteur de température 1",
+            0x13 => "Capteur de température 2",
+            0x14 => "Capteur de température 3",
+            0x15 => "Capteur de température 4",
+            0x16 => "Capteur de température 5",
+            0x17 => "Capteur de température 6",
+            0x18 => "Capteur de température 7",
+            0x19 => "Capteur de température 8",
+            0x1A => "Transitions température 1",
+            0x1B => "Transitions température 2",
+            0x1C => "Durée température 1",
+            0x1D => "Durée température 2",
+            _ => "Spécifique au fabricant",
+        },
+        5 => match id {
+            0x01 => "Advertencia crítica",
+            0x02 => "Temperatura compuesta",
+            0x03 => "Espacio de reserva disponible",
+            0x04 => "Umbral de espacio de reserva",
+            0x05 => "Porcentaje utilizado",
+            0x06 => "Unidades de datos leídas",
+            0x07 => "Unidades de datos escritas",
+            0x08 => "Comandos de lectura del host",
+            0x09 => "Comandos de escritura del host",
+            0x0A => "Tiempo ocupado del controlador",
+            0x0B => "Ciclos de encendido",
+            0x0C => "Horas de encendido",
+            0x0D => "Apagados inseguros",
+            0x0E => "Errores de integridad de medios",
+            0x0F => "Entradas de registro de errores",
+            0x10 => "Tiempo en temperatura de advertencia",
+            0x11 => "Tiempo en temperatura crítica",
+            0x12 => "Sensor de temperatura 1",
+            0x13 => "Sensor de temperatura 2",
+            0x14 => "Sensor de temperatura 3",
+            0x15 => "Sensor de temperatura 4",
+            0x16 => "Sensor de temperatura 5",
+            0x17 => "Sensor de temperatura 6",
+            0x18 => "Sensor de temperatura 7",
+            0x19 => "Sensor de temperatura 8",
+            0x1A => "Transiciones de temperatura 1",
+            0x1B => "Transiciones de temperatura 2",
+            0x1C => "Tiempo en temperatura 1",
+            0x1D => "Tiempo en temperatura 2",
+            _ => "Específico del fabricante",
+        },
+        _ => match id {
+            0x01 => "Critical Warning",
+            0x02 => "Composite Temperature",
+            0x03 => "Available Spare",
+            0x04 => "Available Spare Threshold",
+            0x05 => "Percentage Used",
+            0x06 => "Data Units Read",
+            0x07 => "Data Units Written",
+            0x08 => "Host Read Commands",
+            0x09 => "Host Write Commands",
+            0x0A => "Controller Busy Time",
+            0x0B => "Power Cycles",
+            0x0C => "Power On Hours",
+            0x0D => "Unsafe Shutdowns",
+            0x0E => "Media and Data Integrity Errors",
+            0x0F => "Number of Error Information Log Entries",
+            0x10 => "Warning Composite Temperature Time",
+            0x11 => "Critical Composite Temperature Time",
+            0x12 => "Temperature Sensor 1",
+            0x13 => "Temperature Sensor 2",
+            0x14 => "Temperature Sensor 3",
+            0x15 => "Temperature Sensor 4",
+            0x16 => "Temperature Sensor 5",
+            0x17 => "Temperature Sensor 6",
+            0x18 => "Temperature Sensor 7",
+            0x19 => "Temperature Sensor 8",
+            0x1A => "Thermal Management Temperature 1 Transition Count",
+            0x1B => "Thermal Management Temperature 2 Transition Count",
+            0x1C => "Total Time For Thermal Management Temperature 1",
+            0x1D => "Total Time For Thermal Management Temperature 2",
+            _ => "Vendor Specific",
+        },
+    }
+}
+
+fn ata_attr_name_localized(lang: usize, id: u8) -> &'static str {
+    if lang == 0 {
+        return match id {
+            0x01 => "リードエラーレート",
+            0x02 => "スループットパフォーマンス",
+            0x03 => "スピンアップ時間",
+            0x04 => "スタート/ストップ回数",
+            0x05 => "代替処理済のセクタ数",
+            0x07 => "シークエラーレート",
+            0x08 => "シークタイムパフォーマンス",
+            0x09 => "使用時間",
+            0x0A => "スピンアップ再試行回数",
+            0x0B => "キャリブレーション再試行回数",
+            0x0C => "電源投入回数",
+            0x0D => "ソフトリードエラーレート",
+            0xAA => "予備領域残量",
+            0xAB => "プログラム失敗回数",
+            0xAC => "消去失敗回数",
+            0xAD => "ウェアレベリング回数",
+            0xAE => "予期しない電源断回数",
+            0xB1 => "ウェアレンジデルタ",
+            0xB3 => "使用済予備ブロック数",
+            0xB4 => "未使用予備ブロック数",
+            0xB5 => "総プログラム失敗回数",
+            0xB6 => "消去失敗回数",
+            0xB7 => "SATAダウンシフトエラー数",
+            0xB8 => "エンドツーエンドエラー",
+            0xBB => "回復不能エラー数",
+            0xBC => "コマンドタイムアウト",
+            0xBD => "ハイフライライト",
+            0xBE => "エアフロー温度",
+            0xBF => "衝撃検出エラーレート",
+            0xC0 => "電源断による磁気ヘッド退避回数",
+            0xC1 => "ロード/アンロードサイクル回数",
+            0xC2 => "温度",
+            0xC3 => "ハードウェアECC回復数",
+            0xC4 => "セクタ代替処理発生回数",
+            0xC5 => "代替処理保留中のセクタ数",
+            0xC6 => "回復不能セクタ数",
+            0xC7 => "UltraDMA CRCエラー数",
+            0xC8 => "ライトエラーレート",
+            0xCA => "寿命残量 (%)",
+            0xDC => "ディスクシフト",
+            0xDE => "ロード時間",
+            0xDF => "ロード/アンロード再試行回数",
+            0xE1 => "ロード/アンロードサイクル回数",
+            0xE6 => "ドライブ寿命保護ステータス",
+            0xE7 => "SSD寿命残量",
+            0xE8 => "利用可能予備領域",
+            0xE9 => "メディア消耗指標",
+            0xEA => "平均消去回数",
+            0xEB => "正常ブロック数",
+            0xF0 => "ヘッドシーク時間",
+            0xF1 => "総書き込み量 (ホスト)",
+            0xF2 => "総読み込み量 (ホスト)",
+            0xF9 => "NAND総書き込み量",
+            0xFA => "リードエラー再試行レート",
+            0xFE => "落下保護イベント数",
+            _ => "ベンダー固有",
+        };
+    }
+    if lang == 2 {
+        return match id {
+            0x01 => "读取错误率",
+            0x03 => "起转时间",
+            0x04 => "启动/停止次数",
+            0x05 => "重新映射扇区计数",
+            0x07 => "寻道错误率",
+            0x09 => "通电时间",
+            0x0A => "旋转重试次数",
+            0x0C => "通电次数",
+            0xAE => "意外断电次数",
+            0xBB => "报告的无法纠正错误",
+            0xBC => "命令超时",
+            0xBE => "气流温度",
+            0xC0 => "断电磁头收回次数",
+            0xC1 => "加载/卸载周期计数",
+            0xC2 => "温度",
+            0xC4 => "重映射事件计数",
+            0xC5 => "当前待映射扇区计数",
+            0xC6 => "无法校正的扇区计数",
+            0xC7 => "UltraDMA CRC 错误计数",
+            0xE7 => "SSD 剩余寿命",
+            0xE9 => "介质磨损指标",
+            0xF1 => "主机总写入量",
+            0xF2 => "主机总读取量",
+            _ => ata_attr_name(id),
+        };
+    }
+    if lang == 3 {
+        return match id {
+            0x01 => "讀取錯誤率",
+            0x03 => "起動時間",
+            0x04 => "啟動/停止次數",
+            0x05 => "重新配置磁區數",
+            0x07 => "搜尋錯誤率",
+            0x09 => "已用時間",
+            0x0A => "旋轉重試次數",
+            0x0C => "已用次數",
+            0xAE => "非預期斷電次數",
+            0xBB => "回報無法修正的錯誤",
+            0xBC => "命令逾時",
+            0xBE => "氣流溫度",
+            0xC0 => "斷電退回次數",
+            0xC1 => "載入/卸載循環次數",
+            0xC2 => "溫度",
+            0xC4 => "重新配置事件數",
+            0xC5 => "目前待處理磁區數",
+            0xC6 => "無法修正的磁區數",
+            0xC7 => "UltraDMA CRC 錯誤數",
+            0xE7 => "SSD 剩餘壽命",
+            0xE9 => "媒體磨損指標",
+            0xF1 => "總計寫入 (主機)",
+            0xF2 => "總計讀取 (主機)",
+            _ => ata_attr_name(id),
+        };
+    }
+    ata_attr_name(id)
+}

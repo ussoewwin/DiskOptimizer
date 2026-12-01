@@ -6,6 +6,7 @@ mod bench;
 mod cleanup;
 mod i18n;
 mod settings;
+mod smart;
 mod tray;
 mod win;
 
@@ -181,6 +182,11 @@ pub struct App {
     bench_progress: f32,
     bench_logs: Vec<String>,
     bench_status: String,
+    smart_drives: Vec<smart::SmartDrive>,
+    smart_selected: usize,
+    smart_scanned: bool,
+    smart_rx: Option<Receiver<Vec<smart::SmartDrive>>>,
+    smart_raw_dec: bool,
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -341,6 +347,11 @@ impl App {
             bench_progress: 0.0,
             bench_logs: Vec::new(),
             bench_status: t(lang, "Ready").to_string(),
+            smart_drives: Vec::new(),
+            smart_selected: 0,
+            smart_scanned: false,
+            smart_rx: None,
+            smart_raw_dec: true,
         };
         app.reset_map(70.0, true);
         app.load_boot_rows();
@@ -721,6 +732,22 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.cleanup_scan_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.smart_rx.take() {
+            match rx.try_recv() {
+                Ok(drives) => {
+                    self.smart_drives = drives;
+                    self.smart_scanned = true;
+                    if self.smart_selected >= self.smart_drives.len() {
+                        self.smart_selected = 0;
+                    }
+                    self.status_text = t(self.lang, "Ready").to_string();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.smart_rx = Some(rx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -1296,10 +1323,11 @@ impl App {
             t(self.lang, "TabBoot"),
             t(self.lang, "TabCleanup"),
             t(self.lang, "TabBench"),
+            t(self.lang, "TabSmart"),
         ];
         let gap = 10.0;
         let available = (rect.width() - 44.0 - gap * (labels.len() as f32 - 1.0)).max(120.0);
-        let w = (available / labels.len() as f32).min(200.0);
+        let w = (available / labels.len() as f32).min(190.0);
         let mut x = rect.min.x + 22.0;
         for (i, label) in labels.iter().enumerate() {
             let r = Rect::from_min_size(Pos2::new(x, rect.min.y + 7.0), Vec2::new(w, rect.height() - 14.0));
@@ -1315,7 +1343,7 @@ impl App {
                 r.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                FontId::proportional(if active { 12.5 } else { 12.0 }),
+                FontId::proportional(if active { 12.0 } else { 11.5 }),
                 if active { C_ACCENT } else { C_TEXT2 },
             );
             if resp.clicked() {
@@ -1326,6 +1354,10 @@ impl App {
                 if i == 2 && !self.cleanup_scanned && self.cleanup_scan_rx.is_none() {
                     self.cleanup_scan_rx = Some(cleanup::scan_async());
                     self.status_text = t(self.lang, "BtnScanning").to_string();
+                }
+                if i == 4 && !self.smart_scanned && self.smart_rx.is_none() {
+                    self.smart_rx = Some(smart::scan_async());
+                    self.status_text = t(self.lang, "SmartScanning").to_string();
                 }
             }
             x += w + gap;
@@ -2917,6 +2949,480 @@ impl App {
             });
     }
 
+    fn smart_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
+        let lang = self.lang;
+        let scanning = self.smart_rx.is_some();
+        let c_red = Color32::from_rgb(239, 68, 68);
+        let c_sky = Color32::from_rgb(56, 189, 248);
+
+        let health_color = |h: smart::HealthStatus| -> Color32 {
+            match h {
+                smart::HealthStatus::Good => C_GREEN,
+                smart::HealthStatus::Caution => C_AMBER,
+                smart::HealthStatus::Bad => c_red,
+                smart::HealthStatus::Unknown => C_TEXT3,
+            }
+        };
+        let health_label = |h: smart::HealthStatus| -> &'static str {
+            match h {
+                smart::HealthStatus::Good => t(lang, "SmartGood"),
+                smart::HealthStatus::Caution => t(lang, "SmartCaution"),
+                smart::HealthStatus::Bad => t(lang, "SmartBad"),
+                smart::HealthStatus::Unknown => t(lang, "SmartUnknown"),
+            }
+        };
+        let temp_color = |tc: Option<i32>| -> Color32 {
+            match tc {
+                Some(v) if v >= 65 => c_red,
+                Some(v) if v >= 50 => C_AMBER,
+                Some(_) => C_CYAN,
+                None => C_TEXT3,
+            }
+        };
+
+        // 1) Top drive selector strip + action buttons
+        let top_h = 52.0;
+        let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_h));
+        {
+            let p = ui.painter();
+            p.rect_filled(top_rect, CornerRadius::same(10), C_CARD_BG);
+            p.rect_stroke(top_rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+        }
+
+        // Right-side controls: Refresh, Copy, HEX/DEC toggle
+        let btn_h = 30.0;
+        let btn_y = top_rect.center().y - btn_h * 0.5;
+        let refresh_rect = Rect::from_min_size(
+            Pos2::new(top_rect.max.x - 102.0, btn_y),
+            Vec2::new(90.0, btn_h),
+        );
+        let copy_rect = Rect::from_min_size(
+            Pos2::new(refresh_rect.min.x - 84.0, btn_y),
+            Vec2::new(76.0, btn_h),
+        );
+        let raw_rect = Rect::from_min_size(
+            Pos2::new(copy_rect.min.x - 66.0, btn_y),
+            Vec2::new(58.0, btn_h),
+        );
+
+        let refresh_lbl = if scanning {
+            t(lang, "BtnScanning")
+        } else {
+            t(lang, "SmartRefresh")
+        };
+        if self
+            .button(ui, refresh_rect, refresh_lbl, C_ACCENT, C_TITLE_BG, 11.5, 6, !scanning)
+            .clicked()
+            && !scanning
+        {
+            self.smart_rx = Some(smart::scan_async());
+            self.status_text = t(lang, "SmartScanning").to_string();
+        }
+        let has_selected = self.smart_drives.get(self.smart_selected).is_some();
+        if self
+            .button(ui, copy_rect, t(lang, "SmartCopy"), C_FIELD_BG, C_TEXT, 11.5, 6, has_selected)
+            .clicked()
+            && has_selected
+        {
+            if let Some(d) = self.smart_drives.get(self.smart_selected) {
+                ctx.copy_text(smart::format_report(d));
+                self.status_text = t(lang, "SmartCopied").to_string();
+            }
+        }
+        let raw_lbl = if self.smart_raw_dec {
+            t(lang, "SmartRawDec")
+        } else {
+            t(lang, "SmartRawHex")
+        };
+        if self
+            .button(ui, raw_rect, raw_lbl, C_FIELD_BG, C_TEXT2, 11.0, 6, true)
+            .clicked()
+        {
+            self.smart_raw_dec = !self.smart_raw_dec;
+        }
+
+        // Left-side drive tabs
+        let tabs_right_limit = raw_rect.min.x - 12.0;
+        let mut dx = top_rect.min.x + 12.0;
+        let mut clicked_drive: Option<usize> = None;
+        for (i, d) in self.smart_drives.iter().enumerate() {
+            let pill_w = 132.0;
+            if dx + pill_w > tabs_right_limit {
+                break;
+            }
+            let r = Rect::from_min_size(Pos2::new(dx, top_rect.min.y + 7.0), Vec2::new(pill_w, top_h - 14.0));
+            let active = self.smart_selected == i;
+            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 11.0, 7);
+            let p = ui.painter();
+            if active {
+                p.rect_filled(r, CornerRadius::same(7), C_CARD_BG_ON);
+                p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.2, C_ACCENT), StrokeKind::Inside);
+            } else {
+                let bg = if resp.hovered() { C_FIELD_BG } else { C_NAV_BG };
+                p.rect_filled(r, CornerRadius::same(7), bg);
+                p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, C_BORDER), StrokeKind::Inside);
+            }
+            let hc = health_color(d.health);
+            p.circle_filled(Pos2::new(r.min.x + 12.0, r.center().y), 4.5, hc);
+            let top_line = truncate(&d.letters_display(), 11);
+            p.text(
+                Pos2::new(r.min.x + 22.0, r.min.y + 12.0),
+                Align2::LEFT_CENTER,
+                top_line,
+                FontId::proportional(11.5),
+                if active { C_TEXT } else { C_TEXT2 },
+            );
+            let sub = match (d.health_pct, d.temp_c) {
+                (Some(hp), Some(tc)) => format!("{}%  {}°C", hp, tc),
+                (Some(hp), None) => format!("{}%", hp),
+                (None, Some(tc)) => format!("{}°C", tc),
+                (None, None) => health_label(d.health).to_string(),
+            };
+            p.text(
+                Pos2::new(r.min.x + 22.0, r.max.y - 10.0),
+                Align2::LEFT_CENTER,
+                sub,
+                FontId::proportional(10.0),
+                hc,
+            );
+            if resp.clicked() {
+                clicked_drive = Some(i);
+            }
+            dx += pill_w + 8.0;
+        }
+        if let Some(idx) = clicked_drive {
+            self.smart_selected = idx;
+        }
+
+        // Empty / scanning states
+        let body_top = top_rect.max.y + 10.0;
+        let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, body_top), rect.max);
+        if self.smart_drives.is_empty() {
+            let p = ui.painter();
+            p.rect_filled(body_rect, CornerRadius::same(10), C_CARD_BG);
+            p.rect_stroke(body_rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+            let msg = if scanning {
+                t(lang, "SmartScanning")
+            } else {
+                t(lang, "SmartNoDrives")
+            };
+            p.text(
+                body_rect.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                FontId::proportional(13.5),
+                C_TEXT2,
+            );
+            return;
+        }
+
+        let drive = self.smart_drives[self.smart_selected.min(self.smart_drives.len() - 1)].clone();
+
+        // 2) Drive Summary Card
+        let sum_h = 156.0;
+        let sum_rect = Rect::from_min_size(body_rect.min, Vec2::new(body_rect.width(), sum_h));
+        {
+            let p = ui.painter();
+            p.rect_filled(sum_rect, CornerRadius::same(10), C_CARD_BG);
+            p.rect_stroke(sum_rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+
+            // Model title + capacity + NVMe/SSD/HDD badge
+            let title_y = sum_rect.min.y + 20.0;
+            let badge_txt = if drive.is_nvme {
+                "NVMe"
+            } else if drive.is_ssd {
+                "SSD"
+            } else {
+                "HDD"
+            };
+            let badge_col = if drive.is_nvme {
+                C_ACCENT
+            } else if drive.is_ssd {
+                c_sky
+            } else {
+                C_AMBER
+            };
+            let badge_r = Rect::from_min_size(Pos2::new(sum_rect.min.x + 16.0, title_y - 10.0), Vec2::new(46.0, 20.0));
+            p.rect_filled(badge_r, CornerRadius::same(5), badge_col.linear_multiply(0.18));
+            p.rect_stroke(badge_r, CornerRadius::same(5), Stroke::new(1.0, badge_col), StrokeKind::Inside);
+            p.text(badge_r.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(10.5), badge_col);
+
+            let title_str = format!("{}   [{}]", drive.model, drive.capacity_display());
+            p.text(
+                Pos2::new(badge_r.max.x + 10.0, title_y),
+                Align2::LEFT_CENTER,
+                truncate(&title_str, 74),
+                FontId::proportional(14.5),
+                C_TEXT,
+            );
+            p.line_segment(
+                [Pos2::new(sum_rect.min.x + 14.0, sum_rect.min.y + 38.0), Pos2::new(sum_rect.max.x - 14.0, sum_rect.min.y + 38.0)],
+                Stroke::new(1.0, C_BORDER),
+            );
+
+            // Left status tiles: Health & Temperature
+            let tile_y = sum_rect.min.y + 48.0;
+            let tile_h = sum_rect.max.y - tile_y - 12.0;
+            let h_tile = Rect::from_min_size(Pos2::new(sum_rect.min.x + 16.0, tile_y), Vec2::new(124.0, tile_h));
+            let t_tile = Rect::from_min_size(Pos2::new(h_tile.max.x + 10.0, tile_y), Vec2::new(104.0, tile_h));
+
+            let hc = health_color(drive.health);
+            p.rect_filled(h_tile, CornerRadius::same(8), hc.linear_multiply(0.13));
+            p.rect_stroke(h_tile, CornerRadius::same(8), Stroke::new(1.2, hc), StrokeKind::Inside);
+            p.text(
+                Pos2::new(h_tile.center().x, h_tile.min.y + 18.0),
+                Align2::CENTER_CENTER,
+                t(lang, "SmartHealth"),
+                FontId::proportional(10.5),
+                C_TEXT2,
+            );
+            p.text(
+                Pos2::new(h_tile.center().x, h_tile.center().y + 2.0),
+                Align2::CENTER_CENTER,
+                health_label(drive.health),
+                FontId::proportional(18.0),
+                hc,
+            );
+            if let Some(hp) = drive.health_pct {
+                p.text(
+                    Pos2::new(h_tile.center().x, h_tile.max.y - 16.0),
+                    Align2::CENTER_CENTER,
+                    format!("{} %", hp),
+                    FontId::proportional(13.0),
+                    C_TEXT,
+                );
+            }
+
+            let tc = temp_color(drive.temp_c);
+            p.rect_filled(t_tile, CornerRadius::same(8), tc.linear_multiply(0.13));
+            p.rect_stroke(t_tile, CornerRadius::same(8), Stroke::new(1.2, tc), StrokeKind::Inside);
+            p.text(
+                Pos2::new(t_tile.center().x, t_tile.min.y + 18.0),
+                Align2::CENTER_CENTER,
+                t(lang, "SmartTemp"),
+                FontId::proportional(10.5),
+                C_TEXT2,
+            );
+            let temp_str = match drive.temp_c {
+                Some(v) => format!("{} °C", v),
+                None => "-- °C".to_string(),
+            };
+            p.text(
+                Pos2::new(t_tile.center().x, t_tile.center().y + 6.0),
+                Align2::CENTER_CENTER,
+                temp_str,
+                FontId::proportional(20.0),
+                tc,
+            );
+
+            // Right 2-column metadata grid
+            let meta_x0 = t_tile.max.x + 20.0;
+            let meta_w = (sum_rect.max.x - meta_x0 - 16.0).max(200.0);
+            let col_w = meta_w * 0.5;
+            let row_h = 19.5;
+            let left_rows: [(&str, String); 5] = [
+                (t(lang, "SmartFirmware"), drive.firmware.clone()),
+                (t(lang, "SmartSerial"), drive.serial.clone()),
+                (t(lang, "SmartInterface"), drive.interface.clone()),
+                (t(lang, "SmartTransferMode"), drive.transfer_mode.clone()),
+                (t(lang, "SmartStandard"), drive.standard.clone()),
+            ];
+            let right_rows: [(&str, String); 5] = [
+                (t(lang, "SmartRotation"), drive.rotation.clone()),
+                (
+                    t(lang, "SmartPowerCount"),
+                    drive
+                        .power_cycles
+                        .map(|v| format!("{} {}", fmt_n0(v as i64), t(lang, "SmartUnitCount")))
+                        .unwrap_or_else(|| "--".to_string()),
+                ),
+                (
+                    t(lang, "SmartPowerHours"),
+                    drive
+                        .power_on_hours
+                        .map(|v| format!("{} {}", fmt_n0(v as i64), t(lang, "SmartUnitHours")))
+                        .unwrap_or_else(|| "--".to_string()),
+                ),
+                (
+                    t(lang, "SmartHostReads"),
+                    drive
+                        .host_reads_gb
+                        .map(|v| format!("{} GB", fmt_n0(v as i64)))
+                        .unwrap_or_else(|| "--".to_string()),
+                ),
+                (
+                    t(lang, "SmartHostWrites"),
+                    drive
+                        .host_writes_gb
+                        .map(|v| format!("{} GB", fmt_n0(v as i64)))
+                        .unwrap_or_else(|| "--".to_string()),
+                ),
+            ];
+            for (idx, (k, v)) in left_rows.iter().enumerate() {
+                let y = tile_y + 10.0 + idx as f32 * row_h;
+                p.text(Pos2::new(meta_x0, y), Align2::LEFT_CENTER, *k, FontId::proportional(11.0), C_TEXT3);
+                p.text(
+                    Pos2::new(meta_x0 + 114.0, y),
+                    Align2::LEFT_CENTER,
+                    truncate(v, 24),
+                    FontId::proportional(11.5),
+                    C_TEXT,
+                );
+            }
+            let meta_x1 = meta_x0 + col_w;
+            for (idx, (k, v)) in right_rows.iter().enumerate() {
+                let y = tile_y + 10.0 + idx as f32 * row_h;
+                p.text(Pos2::new(meta_x1, y), Align2::LEFT_CENTER, *k, FontId::proportional(11.0), C_TEXT3);
+                p.text(
+                    Pos2::new(meta_x1 + 114.0, y),
+                    Align2::LEFT_CENTER,
+                    truncate(v, 24),
+                    FontId::proportional(11.5),
+                    C_TEXT,
+                );
+            }
+        }
+
+        // 3) S.M.A.R.T. Attribute Table
+        let tbl_top = sum_rect.max.y + 10.0;
+        let tbl_rect = Rect::from_min_max(Pos2::new(rect.min.x, tbl_top), rect.max);
+        let hdr_h = 28.0;
+        {
+            let p = ui.painter();
+            p.rect_filled(tbl_rect, CornerRadius::same(10), C_CARD_BG);
+            p.rect_stroke(tbl_rect, CornerRadius::same(10), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+            let hdr_rect = Rect::from_min_size(tbl_rect.min, Vec2::new(tbl_rect.width(), hdr_h));
+            p.rect_filled(hdr_rect, CornerRadius::same(10), C_NAV_BG);
+            p.line_segment(
+                [Pos2::new(tbl_rect.min.x, tbl_rect.min.y + hdr_h), Pos2::new(tbl_rect.max.x, tbl_rect.min.y + hdr_h)],
+                Stroke::new(1.0, C_BORDER),
+            );
+            let hy = hdr_rect.center().y;
+            p.text(Pos2::new(tbl_rect.min.x + 36.0, hy), Align2::LEFT_CENTER, t(lang, "SmartColId"), FontId::proportional(11.0), C_TEXT2);
+            p.text(Pos2::new(tbl_rect.min.x + 80.0, hy), Align2::LEFT_CENTER, t(lang, "SmartColAttr"), FontId::proportional(11.0), C_TEXT2);
+            if drive.is_nvme {
+                p.text(Pos2::new(tbl_rect.max.x - 22.0, hy), Align2::RIGHT_CENTER, t(lang, "SmartColRaw"), FontId::proportional(11.0), C_TEXT2);
+            } else {
+                let raw_x = tbl_rect.max.x - 22.0;
+                let thr_x = raw_x - 150.0;
+                let wor_x = thr_x - 68.0;
+                let cur_x = wor_x - 68.0;
+                p.text(Pos2::new(cur_x, hy), Align2::RIGHT_CENTER, t(lang, "SmartColCur"), FontId::proportional(11.0), C_TEXT2);
+                p.text(Pos2::new(wor_x, hy), Align2::RIGHT_CENTER, t(lang, "SmartColWorst"), FontId::proportional(11.0), C_TEXT2);
+                p.text(Pos2::new(thr_x, hy), Align2::RIGHT_CENTER, t(lang, "SmartColThresh"), FontId::proportional(11.0), C_TEXT2);
+                p.text(Pos2::new(raw_x, hy), Align2::RIGHT_CENTER, t(lang, "SmartColRaw"), FontId::proportional(11.0), C_TEXT2);
+            }
+        }
+
+        let list_rect = Rect::from_min_max(
+            Pos2::new(tbl_rect.min.x + 4.0, tbl_rect.min.y + hdr_h + 2.0),
+            Pos2::new(tbl_rect.max.x - 4.0, tbl_rect.max.y - 4.0),
+        );
+        if drive.attributes.is_empty() {
+            ui.painter().text(
+                list_rect.center(),
+                Align2::CENTER_CENTER,
+                t(lang, "SmartUnsupported"),
+                FontId::proportional(12.5),
+                C_TEXT3,
+            );
+            return;
+        }
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(list_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let row_h = 24.0;
+        let show_dec = self.smart_raw_dec;
+        egui::ScrollArea::vertical()
+            .id_salt(("smart-attrs", drive.disk_index))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let w = ui.available_width();
+                for (idx, a) in drive.attributes.iter().enumerate() {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                    let p = ui.painter();
+                    if idx % 2 == 1 {
+                        p.rect_filled(r, CornerRadius::ZERO, C_NAV_BG.linear_multiply(0.65));
+                    }
+                    let dot_col = match a.status {
+                        smart::AttrStatus::Normal => C_GREEN,
+                        smart::AttrStatus::Caution => C_AMBER,
+                        smart::AttrStatus::Bad => c_red,
+                    };
+                    p.circle_filled(Pos2::new(r.min.x + 16.0, r.center().y), 4.0, dot_col);
+                    p.text(
+                        Pos2::new(r.min.x + 32.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{:02X}", a.id),
+                        FontId::monospace(11.0),
+                        C_TEXT2,
+                    );
+                    p.text(
+                        Pos2::new(r.min.x + 76.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        smart::attr_name(lang, drive.is_nvme, a.id),
+                        FontId::proportional(11.5),
+                        C_TEXT,
+                    );
+                    if drive.is_nvme {
+                        let nvme_val = if show_dec {
+                            a.raw_display.as_str()
+                        } else {
+                            a.raw_hex.as_str()
+                        };
+                        p.text(
+                            Pos2::new(r.max.x - 16.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            nvme_val,
+                            FontId::monospace(11.0),
+                            if a.status == smart::AttrStatus::Normal { C_TEXT } else { dot_col },
+                        );
+                    } else {
+                        let raw_x = r.max.x - 16.0;
+                        let thr_x = raw_x - 150.0;
+                        let wor_x = thr_x - 68.0;
+                        let cur_x = wor_x - 68.0;
+                        p.text(
+                            Pos2::new(cur_x, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{}", a.current.unwrap_or(0)),
+                            FontId::monospace(11.0),
+                            C_TEXT,
+                        );
+                        p.text(
+                            Pos2::new(wor_x, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{}", a.worst.unwrap_or(0)),
+                            FontId::monospace(11.0),
+                            C_TEXT2,
+                        );
+                        p.text(
+                            Pos2::new(thr_x, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{}", a.threshold.unwrap_or(0)),
+                            FontId::monospace(11.0),
+                            C_TEXT3,
+                        );
+                        let raw_str = if show_dec {
+                            fmt_n0(a.raw_value as i64)
+                        } else {
+                            a.raw_display.clone()
+                        };
+                        p.text(
+                            Pos2::new(raw_x, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            raw_str,
+                            FontId::monospace(11.0),
+                            if a.status == smart::AttrStatus::Normal { C_TEXT } else { dot_col },
+                        );
+                    }
+                }
+            });
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, C_TITLE_BG);
         ui.painter().line_segment(
@@ -3231,9 +3737,12 @@ impl eframe::App for App {
                 } else if self.tab == 2 {
                     let r = content.shrink2(Vec2::new(36.0, 14.0));
                     self.cleanup_view(ui, r);
-                } else {
+                } else if self.tab == 3 {
                     let r = content.shrink2(Vec2::new(36.0, 14.0));
                     self.bench_view(ui, r);
+                } else {
+                    let r = content.shrink2(Vec2::new(36.0, 14.0));
+                    self.smart_view(ui, &ctx, r);
                 }
                 let foot_rect = Rect::from_min_size(
                     Pos2::new(full.min.x, full.max.y - foot_h),
