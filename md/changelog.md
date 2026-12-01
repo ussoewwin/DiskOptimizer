@@ -1,5 +1,13 @@
 # Changelog
 
+## Version 1.0.5
+
+- **Native Disk Benchmark Tab**: Added a fourth navigation tab (`Benchmark`) powered by a pure Rust Win32 unbuffered asynchronous I/O engine (`src/bench.rs`) using `FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_OVERLAPPED`, and I/O Completion Ports (IOCP) with zero external benchmark binaries.
+- **Four Standard Storage Workloads**: Measures Read and Write throughput (`MB/s`, decimal `10⁶ bytes/s`) across `SEQ1M Q8T1`, `SEQ1M Q1T1`, `RND4K Q32T1`, and `RND4K Q1T1`, supporting both **Run All** and single-workload row clicks with an immediate **Stop** button and live execution log.
+- **Accurate Steady-State & Peak Measurement**: Uses a 0.5-second warm-up followed by a 5-second steady-state I/O loop per pass (excluding ramp-down drain), runs all Read tests before Write tests with a 3-second cooldown in between, reports Peak (`max`) throughput across selectable passes (`1 / 3 / 5`) and test sizes (`256 MiB / 512 MiB / 1 GiB / 2 GiB`), and automatically cleans up `DiskOptimizerBench.tmp`.
+- **Six-Language Localization & Documentation**: Added full Benchmark tab translations across all 6 languages and documented the feature with a screenshot (`png/08_benchmark.png`) in `README.md`.
+- See [Release Notes v1.0.5](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/tag/v1.0.5) for details.
+
 ## Version 1.0.4
 
 - **Real-Time Cleanup Progress & Live Log Streaming**: Emits deleted file counts, reclaimed MB, and incremental progress bar updates every 250 ms during large directory cleanups (such as Rust `.cargo\registry` and `~/.cache`) so the UI stays continuously responsive.
