@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, ERROR_IO_PENDING,
@@ -45,6 +45,10 @@ const BLOCK_1M: usize = 1024 * 1024;
 const PREP_BLOCK: usize = 4 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const INFINITE: u32 = u32::MAX;
+const WARMUP_DURATION: Duration = Duration::from_millis(500);
+const MEASURE_DURATION: Duration = Duration::from_secs(5);
+const COOLDOWN_DURATION: Duration = Duration::from_secs(3);
+const PASS_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TestSize {
@@ -202,14 +206,17 @@ fn run_inner(
         total_bytes / (1024 * 1024)
     )));
     prepare_file(path, total_bytes, cancel, tx)?;
+    if sleep_cancellable(COOLDOWN_DURATION, cancel) {
+        let _ = std::fs::remove_file(path);
+        return Ok(true);
+    }
 
-    let mut read_avg = [0.0f64; TEST_COUNT];
-    let mut write_avg = [0.0f64; TEST_COUNT];
-    let mut read_passes = [0u32; TEST_COUNT];
-    let mut write_passes = [0u32; TEST_COUNT];
+    let mut read_best = [0.0f64; TEST_COUNT];
+    let mut write_best = [0.0f64; TEST_COUNT];
     let mut cancelled = false;
 
-    'tests: for &index in tests {
+    // 1. Run all Read workloads first so Write SLC cache / GC pressure never degrades Read throughput.
+    'reads: for &index in tests {
         if index >= TEST_COUNT {
             continue;
         }
@@ -217,50 +224,22 @@ fn run_inner(
         let block = TEST_BLOCK[index];
         let sequential = TEST_SEQUENTIAL[index];
 
-        for _pass in 0..pass_count {
+        for pass in 0..pass_count {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
-                break 'tests;
+                break 'reads;
             }
-
-            phase = phase.saturating_add(1);
-            let write_base = (phase.saturating_sub(1)) as f32 / total_phases as f32;
-            let write_span = 1.0 / total_phases as f32;
-            let _ = tx.send(BenchEvent::Phase { index, write: true });
-            let _ = tx.send(BenchEvent::Log(format!("{} write", TEST_NAMES[index])));
-            let (bytes, seconds, was_cancelled) = run_io(
-                path,
-                true,
-                sequential,
-                total_bytes,
-                queue,
-                block,
-                cancel,
-                &mut |fraction| {
-                    let value = (write_base + fraction.clamp(0.0, 1.0) * write_span)
-                        .clamp(0.0, 1.0);
-                    let _ = tx.send(BenchEvent::Progress(value));
-                },
-            )?;
-            if was_cancelled {
-                cancelled = true;
-                break 'tests;
-            }
-            let write_mbps = throughput(bytes, seconds);
-            write_passes[index] = write_passes[index].saturating_add(1);
-            write_avg[index] +=
-                (write_mbps - write_avg[index]) / write_passes[index].max(1) as f64;
-            push_result(tx, index, read_avg[index], write_avg[index]);
-            let _ = tx.send(BenchEvent::Log(format!(
-                "{} write {:.2} MB/s (Q{})",
-                TEST_NAMES[index], write_mbps, queue
-            )));
 
             phase = phase.saturating_add(1);
             let read_base = (phase.saturating_sub(1)) as f32 / total_phases as f32;
             let read_span = 1.0 / total_phases as f32;
             let _ = tx.send(BenchEvent::Phase { index, write: false });
-            let _ = tx.send(BenchEvent::Log(format!("{} read", TEST_NAMES[index])));
+            let _ = tx.send(BenchEvent::Log(format!(
+                "{} read (pass {}/{})",
+                TEST_NAMES[index],
+                pass + 1,
+                pass_count
+            )));
             let (bytes, seconds, was_cancelled) = run_io(
                 path,
                 false,
@@ -277,17 +256,84 @@ fn run_inner(
             )?;
             if was_cancelled {
                 cancelled = true;
-                break 'tests;
+                break 'reads;
             }
             let read_mbps = throughput(bytes, seconds);
-            read_passes[index] = read_passes[index].saturating_add(1);
-            read_avg[index] +=
-                (read_mbps - read_avg[index]) / read_passes[index].max(1) as f64;
-            push_result(tx, index, read_avg[index], write_avg[index]);
+            if read_mbps > read_best[index] {
+                read_best[index] = read_mbps;
+            }
+            push_result(tx, index, read_best[index], write_best[index]);
             let _ = tx.send(BenchEvent::Log(format!(
-                "{} read {:.2} MB/s (Q{})",
-                TEST_NAMES[index], read_mbps, queue
+                "{} read {:.2} MB/s (Q{}, peak {:.2})",
+                TEST_NAMES[index], read_mbps, queue, read_best[index]
             )));
+        }
+    }
+
+    // Brief cooldown before Write workloads
+    if !cancelled && sleep_cancellable(COOLDOWN_DURATION, cancel) {
+        cancelled = true;
+    }
+
+    // 2. Run all Write workloads with short recovery intervals between passes.
+    if !cancelled {
+        'writes: for &index in tests {
+            if index >= TEST_COUNT {
+                continue;
+            }
+            let queue = TEST_QUEUE[index];
+            let block = TEST_BLOCK[index];
+            let sequential = TEST_SEQUENTIAL[index];
+
+            for pass in 0..pass_count {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break 'writes;
+                }
+
+                phase = phase.saturating_add(1);
+                let write_base = (phase.saturating_sub(1)) as f32 / total_phases as f32;
+                let write_span = 1.0 / total_phases as f32;
+                let _ = tx.send(BenchEvent::Phase { index, write: true });
+                let _ = tx.send(BenchEvent::Log(format!(
+                    "{} write (pass {}/{})",
+                    TEST_NAMES[index],
+                    pass + 1,
+                    pass_count
+                )));
+                let (bytes, seconds, was_cancelled) = run_io(
+                    path,
+                    true,
+                    sequential,
+                    total_bytes,
+                    queue,
+                    block,
+                    cancel,
+                    &mut |fraction| {
+                        let value = (write_base + fraction.clamp(0.0, 1.0) * write_span)
+                            .clamp(0.0, 1.0);
+                        let _ = tx.send(BenchEvent::Progress(value));
+                    },
+                )?;
+                if was_cancelled {
+                    cancelled = true;
+                    break 'writes;
+                }
+                let write_mbps = throughput(bytes, seconds);
+                if write_mbps > write_best[index] {
+                    write_best[index] = write_mbps;
+                }
+                push_result(tx, index, read_best[index], write_best[index]);
+                let _ = tx.send(BenchEvent::Log(format!(
+                    "{} write {:.2} MB/s (Q{}, peak {:.2})",
+                    TEST_NAMES[index], write_mbps, queue, write_best[index]
+                )));
+
+                if sleep_cancellable(PASS_INTERVAL, cancel) {
+                    cancelled = true;
+                    break 'writes;
+                }
+            }
         }
     }
 
@@ -296,6 +342,17 @@ fn run_inner(
         let _ = tx.send(BenchEvent::Progress(1.0));
     }
     Ok(cancelled)
+}
+
+fn sleep_cancellable(dur: Duration, cancel: &Arc<AtomicBool>) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < dur {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    cancel.load(Ordering::Relaxed)
 }
 
 fn push_result(tx: &Sender<BenchEvent>, index: usize, read_mbps: f64, write_mbps: f64) {
@@ -351,9 +408,10 @@ fn prepare_file(
     Ok(())
 }
 
-/// One measurement phase: keeps `queue` overlapped requests in flight on this
-/// thread until `total_bytes` have been transferred, then returns the elapsed
-/// wall time measured from the first issue to the last completion.
+/// One measurement phase: warms up for `WARMUP_DURATION`, then keeps `queue`
+/// overlapped requests continuously in flight for `MEASURE_DURATION` (looping
+/// cleanly across `total_bytes`), measuring steady-state throughput without
+/// startup or ramp-down tail distortion.
 #[allow(clippy::too_many_arguments)]
 fn run_io(
     path: &Path,
@@ -366,8 +424,8 @@ fn run_io(
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(u64, f64, bool), String> {
     let block_u64 = block.max(BLOCK_4K) as u64;
-    let total_ops = (total_bytes / block_u64).max(1);
-    let queue = queue.max(1).min(total_ops as usize);
+    let total_blocks = (total_bytes / block_u64).max(1);
+    let queue = queue.max(1).min(total_blocks as usize);
     let handle = open(path, write, false, true)?;
     let port = unsafe { CreateIoCompletionPort(handle.0, null_mut(), 0, 1) };
     if port.is_null() {
@@ -381,32 +439,34 @@ fn run_io(
     let base = slots.as_ptr() as usize;
     let stride = std::mem::size_of::<Slot>();
     let mut seq_cursor = 0u64;
-    let mut rng = XorShift::new(0x9E37_79B9_7F4A_7C15 ^ total_ops ^ queue as u64);
-    let mut issued = 0u64;
-    let mut done_bytes = 0u64;
-    let mut since_report = 0u32;
+    let mut rng = XorShift::new(0x9E37_79B9_7F4A_7C15 ^ total_blocks ^ queue as u64);
     let mut cancel_sent = false;
 
     let next_offset = |seq_cursor: &mut u64, rng: &mut XorShift| -> u64 {
         if sequential {
-            let offset = *seq_cursor * block_u64;
-            *seq_cursor += 1;
+            let offset = (*seq_cursor % total_blocks) * block_u64;
+            *seq_cursor = seq_cursor.wrapping_add(1);
             offset
         } else {
-            rng.next() % total_ops * block_u64
+            (rng.next() % total_blocks) * block_u64
         }
     };
 
-    let started = Instant::now();
+    let warmup_start = Instant::now();
+    let mut measuring = false;
+    let mut measure_start = warmup_start;
+    let mut stop_issuing = false;
+    let mut done_bytes = 0u64;
+    let mut measured_bytes = 0u64;
+    let mut measured_secs = 0.0f64;
+    let mut last_report = Instant::now();
+
+    let mut outstanding = 0u64;
     for slot in slots.iter_mut() {
-        if issued >= total_ops {
-            break;
-        }
         let offset = next_offset(&mut seq_cursor, &mut rng);
         issue(&handle, slot, offset, write, block)?;
-        issued += 1;
+        outstanding += 1;
     }
-    let mut outstanding = issued;
 
     while outstanding > 0 {
         if !cancel_sent && cancel.load(Ordering::Relaxed) {
@@ -414,6 +474,7 @@ fn run_io(
                 CancelIoEx(handle.0, null());
             }
             cancel_sent = true;
+            stop_issuing = true;
         }
         let mut bytes = 0u32;
         let mut key = 0usize;
@@ -430,18 +491,36 @@ fn run_io(
             if cancel_sent || err == ERROR_OPERATION_ABORTED {
                 continue;
             }
-            return Err(format!("I/O completion failed: {}", std::io::Error::from_raw_os_error(err as i32)));
+            return Err(format!(
+                "I/O completion failed: {}",
+                std::io::Error::from_raw_os_error(err as i32)
+            ));
         }
         if cancel_sent {
             continue;
         }
-        done_bytes += bytes as u64;
-        since_report += 1;
-        if since_report >= 16 {
-            since_report = 0;
-            on_progress(done_bytes as f32 / total_bytes.max(1) as f32);
+
+        let now = Instant::now();
+        if !measuring {
+            if now.duration_since(warmup_start) >= WARMUP_DURATION {
+                measuring = true;
+                measure_start = now;
+                done_bytes = 0;
+            }
+        } else if !stop_issuing {
+            done_bytes += bytes as u64;
+            let elapsed = now.duration_since(measure_start);
+            if elapsed >= MEASURE_DURATION {
+                measured_bytes = done_bytes;
+                measured_secs = elapsed.as_secs_f64();
+                stop_issuing = true;
+            } else if now.duration_since(last_report) >= Duration::from_millis(100) {
+                last_report = now;
+                on_progress((elapsed.as_secs_f32() / MEASURE_DURATION.as_secs_f32()).clamp(0.0, 1.0));
+            }
         }
-        if issued < total_ops {
+
+        if !stop_issuing {
             let index = (overlapped as usize).checked_sub(base).map(|d| d / stride);
             let slot = match index.and_then(|i| slots.get_mut(i)) {
                 Some(slot) => slot,
@@ -449,17 +528,20 @@ fn run_io(
             };
             let offset = next_offset(&mut seq_cursor, &mut rng);
             issue(&handle, slot, offset, write, block)?;
-            issued += 1;
             outstanding += 1;
         }
     }
-    let seconds = started.elapsed().as_secs_f64();
+
+    if !cancel_sent && measured_secs <= 0.0 {
+        measured_bytes = done_bytes;
+        measured_secs = measure_start.elapsed().as_secs_f64();
+    }
     on_progress(1.0);
 
-    if write {
+    if write && !cancel_sent {
         flush(handle.0)?;
     }
-    Ok((done_bytes, seconds, cancel_sent))
+    Ok((measured_bytes, measured_secs, cancel_sent))
 }
 
 fn issue(handle: &FileHandle, slot: &mut Slot, offset: u64, write: bool, len: usize) -> Result<(), String> {
