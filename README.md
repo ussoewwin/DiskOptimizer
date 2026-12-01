@@ -5,7 +5,7 @@
 <h1 align="center">DiskOptimizer</h1>
 
 <p align="center">
-  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, boot-time defragmentation, and system cleanup utility written in Rust.</strong>
+  <strong>A lightweight, ad-free, open-source Windows storage optimization, SSD TRIM, boot-time defragmentation, system cleanup, and disk benchmark utility written in Rust.</strong>
 </p>
 
 ---
@@ -26,6 +26,7 @@
   4. General / AI caches (`~\.cache`, including `torch` and `huggingface`)
   5. Orphaned Windows Installer packages — active packages are protected by a direct registry `LocalPackage` cross-check
   6. Windows WinSxS component store via `dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase`
+- **Native Disk Benchmark**: Built-in sequential and random transfer-speed benchmark implemented directly on Win32 unbuffered asynchronous I/O (`FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_OVERLAPPED`, and I/O Completion Ports) with no external benchmark binary. Supports four standard workloads (`SEQ1M Q8T1`, `SEQ1M Q1T1`, `RND4K Q32T1`, `RND4K Q1T1`), selectable pass counts (`1 / 3 / 5`) and test file sizes (`256 MiB / 512 MiB / 1 GiB / 2 GiB`), read-first execution with inter-phase cooldown, steady-state 5-second measurement after warm-up, peak MB/s reporting, and automatic cleanup of the temporary `DiskOptimizerBench.tmp` test file.
 - **Six-language interface**: English, Japanese (`日本語`), Simplified Chinese (`简体中文`), Traditional Chinese (`繁體中文`), French (`Français`), Spanish (`Español`), switchable at runtime from Settings.
 - **Persistent configuration**: Drive selection, per-drive action, boot-time toggles, cleanup toggles, and language are stored in `settings.txt` next to the executable.
 
@@ -50,6 +51,12 @@ A master toggle, five target checkboxes, and the history table of files handled 
 The reclaimable size and file count for the selected categories are shown at the top. **Scan** refreshes the estimate; **Run Cleanup** deletes the selected targets and streams progress and results into the execution log. The installer row shows how many active packages are protected.
 
 <img src="png/06_systemcleanup.png" width="500" alt="System Cleanup tab" />
+
+### Benchmark
+
+Select the target drive, pass count (`1 / 3 / 5`), and test file size (`256 MiB / 512 MiB / 1 GiB / 2 GiB`), then click **Run All** or click an individual workload row to measure Read and Write throughput in MB/s with a live execution log.
+
+<img src="png/08_benchmark.png" width="500" alt="Benchmark tab" />
 
 ### Optimization in progress — cluster map
 
@@ -124,7 +131,25 @@ The **System Cleanup** tab scans reclaimable space on entry and offers six indep
 
 **Scan** refreshes the sizes and file counts. **Run Cleanup** deletes the selected categories in order and writes every step to the execution log, including DISM progress percentages. When it finishes, the summary reports the number of files removed and the space freed, and drive capacities are refreshed automatically.
 
-### 5. Settings
+### 5. Disk Benchmark
+
+The **Benchmark** tab measures sequential and random Read / Write throughput on any local fixed drive using unbuffered overlapped Win32 I/O (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`) backed by an I/O Completion Port (IOCP).
+
+- **Target Drive** — Choose any detected local fixed drive (`C:`, `D:`, etc.).
+- **Passes** — Select `1`, `3`, or `5` measurement passes per workload. The peak (maximum) throughput across passes is displayed in decimal `MB/s` (`10⁶ bytes/s`).
+- **Test Size** — Select `256 MiB`, `512 MiB`, `1 GiB`, or `2 GiB`. A temporary file (`DiskOptimizerBench.tmp`) is pre-allocated on the target drive and removed automatically when the run finishes or is stopped.
+- **Run All / Single Workload** — Click **Run All** to execute all four workloads, or click any workload row to run that test individually. During a run, the button switches to **Stop** so the benchmark can be aborted at any time.
+
+| Workload | Block Size | Access Pattern | Queue Depth / Threads | What it measures |
+|---|---|---|---|---|
+| `SEQ1M Q8T1` | 1 MiB | Sequential | Q8, 1 thread | Peak sequential NVMe / SSD / HDD bandwidth |
+| `SEQ1M Q1T1` | 1 MiB | Sequential | Q1, 1 thread | Single-queue sequential transfer speed |
+| `RND4K Q32T1` | 4 KiB | Random | Q32, 1 thread | High-queue-depth random I/O throughput |
+| `RND4K Q1T1` | 4 KiB | Random | Q1, 1 thread | Single-queue random 4K latency-bound throughput |
+
+Each pass runs a 0.5-second warm-up followed by a 5-second steady-state measurement window. When running all tests, all Read workloads complete before Write workloads with a 3-second cooldown in between so write buffering and thermal throttling do not skew read scores.
+
+### 6. Settings
 
 Open the menu with the button in the title bar and choose Settings.
 
