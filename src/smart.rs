@@ -29,7 +29,284 @@ const NVME_DATA_TYPE_IDENTIFY: u32 = 1;
 const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
 
 const ATA_FLAGS_DATA_IN: u16 = 0x02;
+const SCSI_IOCTL_DATA_OUT: u8 = 0;
 const SCSI_IOCTL_DATA_IN: u8 = 1;
+const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
+
+// ------------------------------------------------------------------ SetupAPI / CfgMgr32 for PCIe Link Speed & Width
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevPropKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[repr(C)]
+struct SpDevinfoData {
+    cb_size: u32,
+    class_guid: Guid,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[repr(C)]
+struct SpDeviceInterfaceData {
+    cb_size: u32,
+    interface_class_guid: Guid,
+    flags: u32,
+    reserved: usize,
+}
+
+const GUID_DEVINTERFACE_DISK: Guid = Guid {
+    data1: 0x53F5_6307,
+    data2: 0xB6BF,
+    data3: 0x11D0,
+    data4: [0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B],
+};
+
+const PCI_DEVPROP_FMTID: Guid = Guid {
+    data1: 0x3AB2_2E31,
+    data2: 0x8264,
+    data3: 0x4B4E,
+    data4: [0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62],
+};
+
+const DEVPKEY_PCI_CURRENT_LINK_SPEED: DevPropKey = DevPropKey { fmtid: PCI_DEVPROP_FMTID, pid: 9 };
+const DEVPKEY_PCI_CURRENT_LINK_WIDTH: DevPropKey = DevPropKey { fmtid: PCI_DEVPROP_FMTID, pid: 10 };
+const DEVPKEY_PCI_MAX_LINK_SPEED: DevPropKey = DevPropKey { fmtid: PCI_DEVPROP_FMTID, pid: 11 };
+const DEVPKEY_PCI_MAX_LINK_WIDTH: DevPropKey = DevPropKey { fmtid: PCI_DEVPROP_FMTID, pid: 12 };
+
+const DIGCF_PRESENT: u32 = 0x0000_0002;
+const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+
+#[link(name = "setupapi")]
+extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const Guid,
+        enumerator: *const u16,
+        hwnd_parent: *mut std::ffi::c_void,
+        flags: u32,
+    ) -> *mut std::ffi::c_void;
+    fn SetupDiEnumDeviceInterfaces(
+        device_info_set: *mut std::ffi::c_void,
+        device_info_data: *const SpDevinfoData,
+        interface_class_guid: *const Guid,
+        member_index: u32,
+        device_interface_data: *mut SpDeviceInterfaceData,
+    ) -> i32;
+    fn SetupDiGetDeviceInterfaceDetailW(
+        device_info_set: *mut std::ffi::c_void,
+        device_interface_data: *const SpDeviceInterfaceData,
+        device_interface_detail_data: *mut u8,
+        device_interface_detail_data_size: u32,
+        required_size: *mut u32,
+        device_info_data: *mut SpDevinfoData,
+    ) -> i32;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Get_Parent(pdn_dev_inst: *mut u32, dn_dev_inst: u32, ul_flags: u32) -> u32;
+    fn CM_Get_DevNode_PropertyW(
+        dn_dev_inst: u32,
+        property_key: *const DevPropKey,
+        property_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: *mut u32,
+        ul_flags: u32,
+    ) -> u32;
+}
+
+fn cm_get_u32_prop(dev_inst: u32, key: &DevPropKey) -> Option<u32> {
+    let mut prop_type = 0u32;
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let cr = unsafe {
+        CM_Get_DevNode_PropertyW(
+            dev_inst,
+            key as *const _,
+            &mut prop_type,
+            &mut val as *mut u32 as *mut u8,
+            &mut size,
+            0,
+        )
+    };
+    if cr == 0 && val > 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn query_pcie_link_for_devinst(mut dev_inst: u32) -> Option<String> {
+    // Walk up from Disk devnode -> NVMe PCI Controller devnode (typically 1-2 hops)
+    for _ in 0..4 {
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } != 0 || parent == 0 {
+            break;
+        }
+        dev_inst = parent;
+        if let (Some(cur_spd), Some(cur_w)) = (
+            cm_get_u32_prop(dev_inst, &DEVPKEY_PCI_CURRENT_LINK_SPEED),
+            cm_get_u32_prop(dev_inst, &DEVPKEY_PCI_CURRENT_LINK_WIDTH),
+        ) {
+            let max_spd = cm_get_u32_prop(dev_inst, &DEVPKEY_PCI_MAX_LINK_SPEED).unwrap_or(cur_spd);
+            let max_w = cm_get_u32_prop(dev_inst, &DEVPKEY_PCI_MAX_LINK_WIDTH).unwrap_or(cur_w);
+            return Some(format!(
+                "PCIe {}.0 x{} | PCIe {}.0 x{}",
+                cur_spd, cur_w, max_spd, max_w
+            ));
+        }
+    }
+    None
+}
+
+/// Map physical disk index -> formatted PCIe link mode (e.g. "PCIe 4.0 x4 | PCIe 4.0 x4").
+fn map_pcie_links_to_physical_disks() -> HashMap<u32, String> {
+    #[repr(C)]
+    struct StorageDeviceNumber {
+        device_type: u32,
+        device_number: u32,
+        partition_number: u32,
+    }
+
+    let mut map = HashMap::new();
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_DISK,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if hdev.is_null() || hdev == INVALID_HANDLE_VALUE {
+        return map;
+    }
+
+    let mut idx = 0u32;
+    loop {
+        let mut iface = SpDeviceInterfaceData {
+            cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32,
+            interface_class_guid: GUID_DEVINTERFACE_DISK,
+            flags: 0,
+            reserved: 0,
+        };
+        let ok = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                hdev,
+                std::ptr::null(),
+                &GUID_DEVINTERFACE_DISK,
+                idx,
+                &mut iface,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        idx += 1;
+
+        let mut req_size = 0u32;
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                std::ptr::null_mut(),
+                0,
+                &mut req_size,
+                std::ptr::null_mut(),
+            );
+        }
+        if req_size < 8 {
+            continue;
+        }
+
+        let mut detail_buf = vec![0u8; req_size as usize];
+        // On x64 Windows, SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 (DWORD + WCHAR[1] + 2 padding)
+        let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+        detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+
+        let mut devinfo = SpDevinfoData {
+            cb_size: std::mem::size_of::<SpDevinfoData>() as u32,
+            class_guid: GUID_DEVINTERFACE_DISK,
+            dev_inst: 0,
+            reserved: 0,
+        };
+        let ok2 = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                detail_buf.as_mut_ptr(),
+                req_size,
+                std::ptr::null_mut(),
+                &mut devinfo,
+            )
+        };
+        if ok2 == 0 {
+            continue;
+        }
+
+        // DevicePath starts at byte offset 4 as UTF-16LE null-terminated string
+        let path_u16: Vec<u16> = detail_buf[4..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                path_u16.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            continue;
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut sdn = StorageDeviceNumber {
+            device_type: 0,
+            device_number: 0,
+            partition_number: 0,
+        };
+        let mut returned = 0u32;
+        let ok3 = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                std::ptr::null(),
+                0,
+                &mut sdn as *mut _ as *mut _,
+                std::mem::size_of::<StorageDeviceNumber>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok3 != 0 && sdn.device_type == 7 {
+            if let Some(link) = query_pcie_link_for_devinst(devinfo.dev_inst) {
+                map.insert(sdn.device_number, link);
+            }
+        }
+    }
+
+    unsafe {
+        SetupDiDestroyDeviceInfoList(hdev);
+    }
+    map
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HealthStatus {
@@ -563,12 +840,202 @@ fn clean_ascii(slice: &[u8]) -> String {
 fn populate_nvme(h: HANDLE, drive: &mut SmartDrive) -> bool {
     let id_data = query_nvme_identify(h);
     let log_data = query_nvme_smart_log(h);
+    apply_nvme_data(id_data, log_data, None, drive)
+}
+
+fn is_valid_nvme_identify(buf: &[u8]) -> bool {
+    if buf.len() < 72 {
+        return false;
+    }
+    let model = clean_ascii(&buf[24..64]);
+    model.len() >= 2 && model.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_nvme_smart_log(buf: &[u8]) -> bool {
+    if buf.len() < 192 || buf.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let temp_k = u16::from_le_bytes([buf[1], buf[2]]);
+    let avail_spare = buf[3];
+    // Sanity check: realistic Kelvin temperature (or 0 if sensor absent) and spare <= 100
+    (temp_k == 0 || (200..=450).contains(&temp_k)) && avail_spare <= 100
+}
+
+fn scsi_direct_exec(
+    h: HANDLE,
+    cdb: &[u8],
+    data_in: u8,
+    data: &mut [u8],
+) -> bool {
+    let mut req = ScsiPassThroughDirectWithSense {
+        sptd: ScsiPassThroughDirect {
+            length: std::mem::size_of::<ScsiPassThroughDirect>() as u16,
+            scsi_status: 0,
+            path_id: 0,
+            target_id: 0,
+            lun: 0,
+            cdb_length: cdb.len() as u8,
+            sense_info_length: 32,
+            data_in,
+            data_transfer_length: data.len() as u32,
+            time_out_value: 5,
+            data_buffer: if data.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                data.as_mut_ptr() as *mut _
+            },
+            sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
+            cdb: [0; 16],
+        },
+        sense: [0; 32],
+    };
+    let n = cdb.len().min(16);
+    req.sptd.cdb[..n].copy_from_slice(&cdb[..n]);
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_SCSI_PASS_THROUGH_DIRECT,
+            &mut req as *mut _ as *mut _,
+            std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+            &mut req as *mut _ as *mut _,
+            std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && req.sptd.scsi_status == 0
+}
+
+/// Realtek RTL9210 / RTL9210B USB-NVMe bridge (SCSI opcode 0xE4).
+fn usb_nvme_rtl9210_admin_read(
+    h: HANDLE,
+    opcode: u8,
+    cdw10: u32,
+    nsid: u32,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0xE4;
+    cdb[3] = opcode;
+    cdb[4..8].copy_from_slice(&cdw10.to_le_bytes());
+    cdb[12..16].copy_from_slice(&nsid.to_le_bytes());
+    let mut data = vec![0u8; len];
+    if scsi_direct_exec(h, &cdb, SCSI_IOCTL_DATA_IN, &mut data) {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// ASMedia ASM2362 / ASM2364 USB-NVMe bridge (SCSI opcode 0xE6).
+fn usb_nvme_asmedia_admin_read(
+    h: HANDLE,
+    opcode: u8,
+    cdw10: u32,
+    nsid: u32,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0xE6;
+    cdb[1] = opcode;
+    cdb[3..7].copy_from_slice(&cdw10.to_le_bytes());
+    cdb[12..16].copy_from_slice(&nsid.to_be_bytes());
+    let mut data = vec![0u8; len];
+    if scsi_direct_exec(h, &cdb, SCSI_IOCTL_DATA_IN, &mut data) {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// JMicron JMS583 USB-NVMe bridge (SCSI opcode 0xA1: Write payload -> Execute -> Read data).
+fn usb_nvme_jms583_admin_read(
+    h: HANDLE,
+    opcode: u8,
+    cdw10: u32,
+    nsid: u32,
+    len: usize,
+) -> Option<Vec<u8>> {
+    // 1) Write 512-byte NVMe command payload
+    let mut payload = [0u8; 512];
+    payload[0..4].copy_from_slice(b"NVME");
+    payload[8] = opcode;
+    payload[12..16].copy_from_slice(&nsid.to_le_bytes());
+    payload[48..52].copy_from_slice(&cdw10.to_le_bytes());
+
+    let mut cdb_wr = [0u8; 12];
+    cdb_wr[0] = 0xA1;
+    cdb_wr[1] = 0x80; // DMA Out (write command payload)
+    cdb_wr[3] = ((512usize >> 16) & 0xFF) as u8;
+    cdb_wr[4] = ((512usize >> 8) & 0xFF) as u8;
+    cdb_wr[5] = (512usize & 0xFF) as u8;
+    if !scsi_direct_exec(h, &cdb_wr, SCSI_IOCTL_DATA_OUT, &mut payload) {
+        return None;
+    }
+
+    // 2) Execute command
+    let mut cdb_ex = [0u8; 12];
+    cdb_ex[0] = 0xA1;
+    cdb_ex[1] = 0x0F;
+    let mut empty = [];
+    if !scsi_direct_exec(h, &cdb_ex, SCSI_IOCTL_DATA_UNSPECIFIED, &mut empty) {
+        return None;
+    }
+
+    // 3) Read response payload
+    let mut cdb_rd = [0u8; 12];
+    cdb_rd[0] = 0xA1;
+    cdb_rd[1] = 0x82; // DMA In (read response)
+    cdb_rd[3] = ((len >> 16) & 0xFF) as u8;
+    cdb_rd[4] = ((len >> 8) & 0xFF) as u8;
+    cdb_rd[5] = (len & 0xFF) as u8;
+    let mut data = vec![0u8; len];
+    if scsi_direct_exec(h, &cdb_rd, SCSI_IOCTL_DATA_IN, &mut data) {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Try the 3 major USB-NVMe bridges (Realtek RTL9210, ASMedia ASM236x, JMicron JMS583).
+fn populate_usb_nvme(h: HANDLE, drive: &mut SmartDrive) -> bool {
+    // Get Log Page CDW10: LID = 0x02 (SMART/Health), NUMDL = (512/4 - 1) = 127 = 0x7F -> 0x007F_0002
+    const SMART_CDW10: u32 = 0x007F_0002;
+    const IDENT_CDW10: u32 = 0x0000_0001; // CNS = 1 (Controller)
+
+    type BridgeFn = fn(HANDLE, u8, u32, u32, usize) -> Option<Vec<u8>>;
+    let bridges: [(&str, BridgeFn); 3] = [
+        ("USB (NVMe / RTL9210)", usb_nvme_rtl9210_admin_read),
+        ("USB (NVMe / ASM236x)", usb_nvme_asmedia_admin_read),
+        ("USB (NVMe / JMS583)", usb_nvme_jms583_admin_read),
+    ];
+
+    for (iface_name, func) in bridges {
+        let log_data = func(h, 0x02, SMART_CDW10, 0xFFFF_FFFF, 512)
+            .filter(|b| is_valid_nvme_smart_log(b))
+            .or_else(|| func(h, 0x02, SMART_CDW10, 0, 512).filter(|b| is_valid_nvme_smart_log(b)));
+        let id_data = func(h, 0x06, IDENT_CDW10, 0, 4096).filter(|b| is_valid_nvme_identify(b));
+
+        if log_data.is_some() || id_data.is_some() {
+            return apply_nvme_data(id_data, log_data, Some(iface_name), drive);
+        }
+    }
+    false
+}
+
+fn apply_nvme_data(
+    id_data: Option<Vec<u8>>,
+    log_data: Option<Vec<u8>>,
+    interface_override: Option<&str>,
+    drive: &mut SmartDrive,
+) -> bool {
     if id_data.is_none() && log_data.is_none() {
         return false;
     }
     drive.is_nvme = true;
     drive.is_ssd = true;
-    drive.interface = "NVM Express".to_string();
+    drive.interface = interface_override.unwrap_or("NVM Express").to_string();
     drive.rotation = "SSD".to_string();
     drive.features = "S.M.A.R.T., TRIM, VolatileWriteCache".to_string();
 
@@ -1487,6 +1954,7 @@ fn fmt_u128_commas(n: u128) -> String {
 
 pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
     let letter_map = map_letters_to_physical_disks();
+    let pcie_link_map = map_pcie_links_to_physical_disks();
     let mut drives = Vec::new();
 
     for disk_index in 0..32u32 {
@@ -1560,11 +2028,25 @@ pub fn enumerate_smart_drives() -> Vec<SmartDrive> {
 
         if desc.bus_type == 17 {
             populate_nvme(h, &mut drive);
+            if let Some(link) = pcie_link_map.get(&disk_index) {
+                drive.transfer_mode = link.clone();
+            }
         } else {
             let is_usb = desc.bus_type == 7;
-            if !populate_ata(h, disk_index, is_usb, &mut drive) {
+            if is_usb {
+                // USB drives: try USB-NVMe bridges first if not SATA, or SAT first then USB-NVMe
+                if !populate_ata(h, disk_index, true, &mut drive) {
+                    if !populate_usb_nvme(h, &mut drive) {
+                        populate_nvme(h, &mut drive);
+                    }
+                }
+            } else if !populate_ata(h, disk_index, false, &mut drive) {
                 // Fallback: some NVMe drives behind RAID/storage controllers still respond to NVMe query
-                populate_nvme(h, &mut drive);
+                if populate_nvme(h, &mut drive) {
+                    if let Some(link) = pcie_link_map.get(&disk_index) {
+                        drive.transfer_mode = link.clone();
+                    }
+                }
             }
         }
 
