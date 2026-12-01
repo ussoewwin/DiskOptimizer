@@ -1831,11 +1831,6 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
                         drive.temp_c = Some(t);
                     }
                 }
-                0xE7 | 0xE9 if drive.is_ssd && drive.health_pct.is_none() => {
-                    if current <= 100 {
-                        drive.health_pct = Some(current);
-                    }
-                }
                 _ => {}
             }
 
@@ -1865,9 +1860,12 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
         if !attrs.is_empty() {
             drive.smart_supported = true;
             drive.attributes = attrs;
-            drive.health = if has_bad {
+            if drive.is_ssd {
+                apply_sata_ssd_vendor_metrics(drive);
+            }
+            drive.health = if has_bad || drive.health_pct == Some(0) {
                 HealthStatus::Bad
-            } else if has_caution {
+            } else if has_caution || matches!(drive.health_pct, Some(p) if p <= 10) {
                 HealthStatus::Caution
             } else {
                 HealthStatus::Good
@@ -1876,6 +1874,156 @@ fn populate_ata(h: HANDLE, disk_index: u32, is_usb: bool, drive: &mut SmartDrive
     }
 
     true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SataSsdVendor {
+    Samsung,
+    CrucialMicron,
+    WdSanDisk,
+    IntelSolidigm,
+    Kingston,
+    KioxiaToshiba,
+    Generic,
+}
+
+fn detect_sata_ssd_vendor(model: &str) -> SataSsdVendor {
+    let m = model.to_ascii_uppercase();
+    if m.contains("SAMSUNG") || m.starts_with("MZ-") || m.starts_with("MZ7") || m.starts_with("PM8") {
+        SataSsdVendor::Samsung
+    } else if m.contains("CRUCIAL")
+        || m.contains("MICRON")
+        || m.starts_with("CT")
+        || m.starts_with("MTFD")
+        || m.contains("MX500")
+        || m.contains("BX500")
+    {
+        SataSsdVendor::CrucialMicron
+    } else if m.contains("SANDISK")
+        || m.starts_with("SDSS")
+        || m.starts_with("WDC ")
+        || m.starts_with("WD ")
+        || m.contains("WESTERN DIGITAL")
+    {
+        SataSsdVendor::WdSanDisk
+    } else if m.contains("INTEL") || m.contains("SOLIDIGM") || m.starts_with("SSDSC") {
+        SataSsdVendor::IntelSolidigm
+    } else if m.contains("KINGSTON")
+        || m.starts_with("SA400")
+        || m.starts_with("KC600")
+        || m.starts_with("SUV")
+    {
+        SataSsdVendor::Kingston
+    } else if m.contains("KIOXIA") || m.contains("TOSHIBA") || m.contains("EXCERIA") || m.contains("TR200") {
+        SataSsdVendor::KioxiaToshiba
+    } else {
+        SataSsdVendor::Generic
+    }
+}
+
+fn find_attr(attrs: &[SmartAttribute], id: u8) -> Option<&SmartAttribute> {
+    attrs.iter().find(|a| a.id == id)
+}
+
+fn decode_generic_gb_from_raw(raw: u64) -> u64 {
+    // Heuristic for generic Phison / SMI / JMicron SATA SSD controllers:
+    // - Values > 50_000_000 are typically 512-byte LBAs
+    // - Values > 500_000 are typically 32 MiB units
+    // - Smaller values are typically direct GiB
+    if raw > 50_000_000 {
+        ((raw as u128 * 512) / 1_073_741_824) as u64
+    } else if raw > 500_000 {
+        raw / 32
+    } else {
+        raw
+    }
+}
+
+/// Interpret vendor-specific SATA SSD S.M.A.R.T. attributes for remaining life (%) and host reads/writes (GB).
+fn apply_sata_ssd_vendor_metrics(drive: &mut SmartDrive) {
+    let vendor = detect_sata_ssd_vendor(&drive.model);
+    let attrs = &drive.attributes;
+
+    // 1) Remaining Life %
+    let life_pct: Option<u8> = match vendor {
+        SataSsdVendor::Samsung => find_attr(attrs, 0xB1)
+            .and_then(|a| a.current)
+            .filter(|&c| c <= 100)
+            .or_else(|| find_attr(attrs, 0xE7).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::CrucialMicron => find_attr(attrs, 0xCA)
+            .map(|a| {
+                let raw_used = (a.raw_value & 0xFF) as u8;
+                if raw_used <= 100 {
+                    100u8.saturating_sub(raw_used)
+                } else {
+                    a.current.unwrap_or(100).min(100)
+                }
+            })
+            .or_else(|| find_attr(attrs, 0xE7).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::WdSanDisk => find_attr(attrs, 0xE6)
+            .and_then(|a| {
+                let lo = (a.raw_value & 0xFFFF) as u32;
+                if lo > 100 && lo <= 10_000 {
+                    // SanDisk / WD stores hundredths of percent used (e.g. 1200 = 12.00% used)
+                    Some(100u8.saturating_sub((lo / 100) as u8))
+                } else {
+                    a.current.filter(|&c| c <= 100)
+                }
+            })
+            .or_else(|| find_attr(attrs, 0xE9).and_then(|a| a.current).filter(|&c| c <= 100))
+            .or_else(|| find_attr(attrs, 0xE8).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::IntelSolidigm => find_attr(attrs, 0xE9)
+            .and_then(|a| a.current)
+            .filter(|&c| c <= 100)
+            .or_else(|| find_attr(attrs, 0xE8).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::Kingston => find_attr(attrs, 0xE7)
+            .and_then(|a| a.current)
+            .filter(|&c| c <= 100)
+            .or_else(|| find_attr(attrs, 0xE9).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::KioxiaToshiba => find_attr(attrs, 0xA9)
+            .and_then(|a| a.current)
+            .filter(|&c| c <= 100)
+            .or_else(|| find_attr(attrs, 0xE7).and_then(|a| a.current).filter(|&c| c <= 100))
+            .or_else(|| find_attr(attrs, 0xE9).and_then(|a| a.current).filter(|&c| c <= 100)),
+        SataSsdVendor::Generic => [0xE7u8, 0xCA, 0xA9, 0xE9, 0xAD, 0xB1]
+            .iter()
+            .find_map(|&id| find_attr(attrs, id).and_then(|a| a.current).filter(|&c| c <= 100)),
+    };
+    if let Some(p) = life_pct {
+        drive.health_pct = Some(p);
+    }
+
+    // 2) Total Host Writes / Reads (GB / GiB)
+    let (writes_gb, reads_gb): (Option<u64>, Option<u64>) = match vendor {
+        SataSsdVendor::Samsung => (
+            find_attr(attrs, 0xF1).map(|a| ((a.raw_value as u128 * 512) / 1_073_741_824) as u64),
+            find_attr(attrs, 0xF2).map(|a| ((a.raw_value as u128 * 512) / 1_073_741_824) as u64),
+        ),
+        SataSsdVendor::CrucialMicron => (
+            find_attr(attrs, 0xF6)
+                .map(|a| ((a.raw_value as u128 * 512) / 1_073_741_824) as u64)
+                .or_else(|| find_attr(attrs, 0xF1).map(|a| decode_generic_gb_from_raw(a.raw_value))),
+            find_attr(attrs, 0xF2).map(|a| decode_generic_gb_from_raw(a.raw_value)),
+        ),
+        SataSsdVendor::IntelSolidigm => (
+            find_attr(attrs, 0xF1).map(|a| a.raw_value / 32),
+            find_attr(attrs, 0xF2).map(|a| a.raw_value / 32),
+        ),
+        SataSsdVendor::Kingston | SataSsdVendor::KioxiaToshiba => (
+            find_attr(attrs, 0xF1).map(|a| a.raw_value),
+            find_attr(attrs, 0xF2).map(|a| a.raw_value),
+        ),
+        SataSsdVendor::WdSanDisk | SataSsdVendor::Generic => (
+            find_attr(attrs, 0xF1).map(|a| decode_generic_gb_from_raw(a.raw_value)),
+            find_attr(attrs, 0xF2).map(|a| decode_generic_gb_from_raw(a.raw_value)),
+        ),
+    };
+    if let Some(w) = writes_gb {
+        drive.host_writes_gb = Some(w);
+    }
+    if let Some(r) = reads_gb {
+        drive.host_reads_gb = Some(r);
+    }
 }
 
 fn ata_attr_name(id: u8) -> &'static str {
@@ -1892,6 +2040,7 @@ fn ata_attr_name(id: u8) -> &'static str {
         0x0B => "Recalibration Retries",
         0x0C => "Power Cycle Count",
         0x0D => "Soft Read Error Rate",
+        0xA9 => "Remaining Lifetime %",
         0xAA => "Available Reserved Space",
         0xAB => "SSD Program Fail Count",
         0xAC => "SSD Erase Fail Count",
@@ -1932,6 +2081,7 @@ fn ata_attr_name(id: u8) -> &'static str {
         0xF0 => "Head Flying Hours",
         0xF1 => "Total Host Writes",
         0xF2 => "Total Host Reads",
+        0xF6 => "Cumulative Host Sectors Written",
         0xF9 => "NAND Writes",
         0xFA => "Read Error Retry Rate",
         0xFE => "Free Fall Protection",
@@ -2283,6 +2433,7 @@ fn ata_attr_name_localized(lang: usize, id: u8) -> &'static str {
             0x0B => "キャリブレーション再試行回数",
             0x0C => "電源投入回数",
             0x0D => "ソフトリードエラーレート",
+            0xA9 => "寿命残量 (%)",
             0xAA => "予備領域残量",
             0xAB => "プログラム失敗回数",
             0xAC => "消去失敗回数",
@@ -2323,6 +2474,7 @@ fn ata_attr_name_localized(lang: usize, id: u8) -> &'static str {
             0xF0 => "ヘッドシーク時間",
             0xF1 => "総書き込み量 (ホスト)",
             0xF2 => "総読み込み量 (ホスト)",
+            0xF6 => "ホスト総書き込みセクタ数",
             0xF9 => "NAND総書き込み量",
             0xFA => "リードエラー再試行レート",
             0xFE => "落下保護イベント数",

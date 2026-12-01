@@ -3262,19 +3262,19 @@ impl App {
                 let y = tile_y + 10.0 + idx as f32 * row_h;
                 p.text(Pos2::new(meta_x0, y), Align2::LEFT_CENTER, *k, FontId::proportional(11.0), C_TEXT3);
                 p.text(
-                    Pos2::new(meta_x0 + 114.0, y),
+                    Pos2::new(meta_x0 + 106.0, y),
                     Align2::LEFT_CENTER,
-                    truncate(v, 24),
+                    truncate(v, 30),
                     FontId::proportional(11.5),
                     C_TEXT,
                 );
             }
-            let meta_x1 = meta_x0 + col_w;
+            let meta_x1 = meta_x0 + col_w + 14.0;
             for (idx, (k, v)) in right_rows.iter().enumerate() {
                 let y = tile_y + 10.0 + idx as f32 * row_h;
                 p.text(Pos2::new(meta_x1, y), Align2::LEFT_CENTER, *k, FontId::proportional(11.0), C_TEXT3);
                 p.text(
-                    Pos2::new(meta_x1 + 114.0, y),
+                    Pos2::new(meta_x1 + 106.0, y),
                     Align2::LEFT_CENTER,
                     truncate(v, 24),
                     FontId::proportional(11.5),
