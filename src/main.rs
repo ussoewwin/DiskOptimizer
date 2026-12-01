@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod cleanup;
 mod i18n;
 mod settings;
@@ -170,6 +171,16 @@ pub struct App {
     cleanup_progress: f32,
     cleanup_logs: Vec<String>,
     cleanup_summary_msg: String,
+    bench_size: usize,
+    bench_passes: usize,
+    bench_drive: usize,
+    bench_results: [bench::BenchResult; bench::TEST_COUNT],
+    bench_rx: Option<Receiver<bench::BenchEvent>>,
+    bench_cancel: Arc<AtomicBool>,
+    bench_root: Option<std::path::PathBuf>,
+    bench_progress: f32,
+    bench_logs: Vec<String>,
+    bench_status: String,
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -266,6 +277,20 @@ impl App {
             .get("ColorblindMap")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let bench_size = cfg
+            .get("Bench_Size")
+            .and_then(|v| bench::TestSize::from_label(v))
+            .and_then(|v| bench::TestSize::ALL.iter().position(|x| *x == v))
+            .unwrap_or(2);
+        let bench_passes = cfg
+            .get("Bench_Passes")
+            .and_then(|v| bench::Passes::from_label(v))
+            .and_then(|v| bench::Passes::ALL.iter().position(|x| *x == v))
+            .unwrap_or(1);
+        let bench_drive = cfg
+            .get("Bench_Drive")
+            .and_then(|v| drives.iter().position(|d| d.letter == v.as_str()))
+            .unwrap_or_else(|| drives.iter().position(|d| !d.is_network).unwrap_or(0));
         let mut app = App {
             lang,
             tab: 0,
@@ -306,6 +331,16 @@ impl App {
             cleanup_progress: 0.0,
             cleanup_logs: Vec::new(),
             cleanup_summary_msg: String::new(),
+            bench_size,
+            bench_passes,
+            bench_drive,
+            bench_results: [bench::BenchResult::default(); bench::TEST_COUNT],
+            bench_rx: None,
+            bench_cancel: Arc::new(AtomicBool::new(false)),
+            bench_root: None,
+            bench_progress: 0.0,
+            bench_logs: Vec::new(),
+            bench_status: t(lang, "Ready").to_string(),
         };
         app.reset_map(70.0, true);
         app.load_boot_rows();
@@ -407,6 +442,19 @@ impl App {
         for (i, k) in cleanup_keys.iter().enumerate() {
             lines.push(format!("{}={}", k, if self.cleanup_chk[i] { "True" } else { "False" }));
         }
+        let bench_size = bench::TestSize::ALL
+            .get(self.bench_size)
+            .copied()
+            .unwrap_or(bench::TestSize::MiB1024);
+        let bench_passes = bench::Passes::ALL
+            .get(self.bench_passes)
+            .copied()
+            .unwrap_or(bench::Passes::One);
+        lines.push(format!("Bench_Size={}", bench_size.label()));
+        lines.push(format!("Bench_Passes={}", bench_passes.label()));
+        if let Some(drive) = self.drives.get(self.bench_drive) {
+            lines.push(format!("Bench_Drive={}", drive.letter));
+        }
         lines.push(format!(
             "AutoStart={}",
             if self.autostart { "True" } else { "False" }
@@ -421,6 +469,63 @@ impl App {
         ));
         settings::save(&lines);
         self.saved_once = true;
+    }
+
+    fn start_bench(&mut self, tests: Vec<usize>) {
+        if self.bench_rx.is_some() {
+            return;
+        }
+        let index = self.bench_drive.min(self.drives.len().saturating_sub(1));
+        let (letter, free, is_network) = match self.drives.get(index) {
+            Some(drive) => (drive.letter.clone(), drive.free, drive.is_network),
+            None => {
+                self.bench_status = t(self.lang, "BenchSelectDrive").to_string();
+                self.status_text = self.bench_status.clone();
+                return;
+            }
+        };
+        if is_network {
+            self.bench_status = t(self.lang, "BenchNetwork").to_string();
+            self.status_text = self.bench_status.clone();
+            return;
+        }
+        let size = bench::TestSize::ALL
+            .get(self.bench_size)
+            .copied()
+            .unwrap_or(bench::TestSize::MiB1024);
+        let required = size.bytes().saturating_add(bench::reserve_bytes());
+        if free < required {
+            self.bench_status = tf(
+                self.lang,
+                "BenchNeedSpace",
+                &[Arg::from(required as f64 / (1024.0 * 1024.0 * 1024.0))],
+            );
+            self.status_text = self.bench_status.clone();
+            return;
+        }
+        let passes = bench::Passes::ALL
+            .get(self.bench_passes)
+            .copied()
+            .unwrap_or(bench::Passes::One);
+        for &test in tests.iter() {
+            if test < self.bench_results.len() {
+                self.bench_results[test] = bench::BenchResult::default();
+            }
+        }
+        self.bench_progress = 0.0;
+        self.bench_logs.clear();
+        self.bench_cancel = Arc::new(AtomicBool::new(false));
+        self.bench_status = t(self.lang, "BenchPreparing").to_string();
+        self.status_text = self.bench_status.clone();
+        let root = std::path::PathBuf::from(format!("{}\\", letter));
+        self.bench_root = Some(root.clone());
+        self.bench_rx = Some(bench::run(
+            root,
+            size,
+            passes,
+            tests,
+            self.bench_cancel.clone(),
+        ));
     }
 
     fn selected(&self) -> Vec<usize> {
@@ -666,6 +771,81 @@ impl App {
             }
             if still_running {
                 self.cleanup_run_rx = Some(rx);
+            }
+        }
+        if let Some(rx) = self.bench_rx.take() {
+            let mut still_running = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(bench::BenchEvent::Log(message)) => {
+                        self.bench_logs.push(message);
+                        if self.bench_logs.len() > 200 {
+                            self.bench_logs.drain(0..50);
+                        }
+                    }
+                    Ok(bench::BenchEvent::Progress(progress)) => {
+                        self.bench_progress = progress.clamp(0.0, 1.0);
+                    }
+                    Ok(bench::BenchEvent::Phase { index, write }) => {
+                        let phase = if write {
+                            t(self.lang, "BenchWriteShort")
+                        } else {
+                            t(self.lang, "BenchReadShort")
+                        };
+                        self.bench_status = tf(
+                            self.lang,
+                            "BenchPhase",
+                            &[
+                                Arg::from(bench::TEST_NAMES[index.min(bench::TEST_COUNT - 1)]),
+                                Arg::from(phase),
+                            ],
+                        );
+                        self.status_text = self.bench_status.clone();
+                    }
+                    Ok(bench::BenchEvent::Result {
+                        index,
+                        read_mbps,
+                        write_mbps,
+                    }) => {
+                        if index < self.bench_results.len() {
+                            self.bench_results[index] = bench::BenchResult {
+                                read_mbps,
+                                write_mbps,
+                            };
+                        }
+                    }
+                    Ok(bench::BenchEvent::Finished { cancelled, error }) => {
+                        still_running = false;
+                        self.bench_progress = 1.0;
+                        self.bench_status = if let Some(error) = error {
+                            error
+                        } else if cancelled {
+                            t(self.lang, "BenchCancelled").to_string()
+                        } else {
+                            t(self.lang, "BenchDone").to_string()
+                        };
+                        self.status_text = self.bench_status.clone();
+                        self.bench_root = None;
+                        let letter = self
+                            .drives
+                            .get(self.bench_drive)
+                            .map(|drive| drive.letter.clone());
+                        if let Some(letter) = letter {
+                            self.cap_rx = Some(win::refresh_capacities_async(vec![letter]));
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        still_running = false;
+                        self.bench_status = t(self.lang, "BenchCancelled").to_string();
+                        self.status_text = self.bench_status.clone();
+                        break;
+                    }
+                }
+            }
+            if still_running {
+                self.bench_rx = Some(rx);
             }
         }
         if self.prog.is_none() || !self.view_progress {
@@ -1115,10 +1295,13 @@ impl App {
             t(self.lang, "TabDisk"),
             t(self.lang, "TabBoot"),
             t(self.lang, "TabCleanup"),
+            t(self.lang, "TabBench"),
         ];
+        let gap = 10.0;
+        let available = (rect.width() - 44.0 - gap * (labels.len() as f32 - 1.0)).max(120.0);
+        let w = (available / labels.len() as f32).min(200.0);
         let mut x = rect.min.x + 22.0;
         for (i, label) in labels.iter().enumerate() {
-            let w = 200.0;
             let r = Rect::from_min_size(Pos2::new(x, rect.min.y + 7.0), Vec2::new(w, rect.height() - 14.0));
             let active = self.tab == i;
             let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 12.0, 8);
@@ -1145,7 +1328,7 @@ impl App {
                     self.status_text = t(self.lang, "BtnScanning").to_string();
                 }
             }
-            x += w + 10.0;
+            x += w + gap;
         }
     }
 
@@ -2425,6 +2608,315 @@ impl App {
             });
     }
 
+    fn bench_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let lang = self.lang;
+        let running = self.bench_rx.is_some();
+        let pad = 6.0;
+        ui.painter().text(
+            Pos2::new(rect.min.x, rect.min.y + 4.0),
+            Align2::LEFT_TOP,
+            t(lang, "BenchSub"),
+            FontId::proportional(12.0),
+            C_TEXT2,
+        );
+
+        // ---- target drive strip + All/Stop
+        let head = Rect::from_min_size(
+            Pos2::new(rect.min.x, rect.min.y + 26.0),
+            Vec2::new(rect.width(), 54.0),
+        );
+        {
+            let p = ui.painter();
+            p.rect_filled(head, CornerRadius::same(8), C_CARD_BG);
+            p.rect_stroke(head, CornerRadius::same(8), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+            p.text(
+                Pos2::new(head.min.x + 16.0, head.center().y),
+                Align2::LEFT_CENTER,
+                t(lang, "BenchTarget"),
+                FontId::proportional(12.0),
+                C_TEXT2,
+            );
+        }
+
+        let all_r = Rect::from_min_size(
+            Pos2::new(head.max.x - 186.0, head.center().y - 17.0),
+            Vec2::new(172.0, 34.0),
+        );
+        if running {
+            if self
+                .button(ui, all_r, t(lang, "BenchStop"), Color32::from_rgb(220, 38, 38), C_WHITE, 12.5, 6, true)
+                .clicked()
+            {
+                self.bench_cancel.store(true, Ordering::Relaxed);
+                self.bench_status = t(lang, "BenchStopping").to_string();
+                self.status_text = self.bench_status.clone();
+            }
+        } else if self
+            .button(ui, all_r, t(lang, "BenchAll"), C_ACCENT, Color32::from_rgb(8, 24, 18), 12.5, 6, true)
+            .clicked()
+        {
+            let tests: Vec<usize> = (0..bench::TEST_COUNT).collect();
+            self.start_bench(tests);
+        }
+
+        // ---- drive pills (local drives only)
+        let mut dx = head.min.x + 16.0 + 86.0;
+        let drive_w = 64.0;
+        for (i, drive) in self.drives.clone().iter().enumerate() {
+            if drive.is_network {
+                continue;
+            }
+            if dx + drive_w > all_r.min.x - 12.0 {
+                break;
+            }
+            let r = Rect::from_min_size(Pos2::new(dx, head.center().y - 14.0), Vec2::new(drive_w, 28.0));
+            let active = self.bench_drive == i;
+            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 11.5, 6);
+            let p = ui.painter();
+            if active {
+                p.rect_filled(r, CornerRadius::same(6), C_ACCENT.linear_multiply(0.18));
+                p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, C_ACCENT), StrokeKind::Inside);
+            } else if resp.hovered() && !running {
+                p.rect_filled(r, CornerRadius::same(6), C_FIELD_BG);
+            }
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                drive.letter.as_str(),
+                FontId::proportional(11.5),
+                if active { C_ACCENT } else { C_TEXT2 },
+            );
+            if resp.clicked() && !running {
+                self.bench_drive = i;
+                self.bench_results = [bench::BenchResult::default(); bench::TEST_COUNT];
+                self.save_settings();
+            }
+            dx += drive_w + pad;
+        }
+
+        // ---- options strip: passes / size
+        let opt = Rect::from_min_size(
+            Pos2::new(rect.min.x, head.max.y + 8.0),
+            Vec2::new(rect.width(), 40.0),
+        );
+        {
+            let p = ui.painter();
+            p.rect_filled(opt, CornerRadius::same(8), C_CARD_BG);
+            p.rect_stroke(opt, CornerRadius::same(8), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+            p.text(
+                Pos2::new(opt.min.x + 16.0, opt.center().y),
+                Align2::LEFT_CENTER,
+                t(lang, "BenchTestCount"),
+                FontId::proportional(11.5),
+                C_TEXT2,
+            );
+        }
+        let mut ox = opt.min.x + 16.0 + 76.0;
+        for (i, passes) in bench::Passes::ALL.iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(ox, opt.center().y - 13.0), Vec2::new(42.0, 26.0));
+            let active = self.bench_passes == i;
+            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 11.5, 5);
+            let p = ui.painter();
+            if active {
+                p.rect_filled(r, CornerRadius::same(5), C_ACCENT.linear_multiply(0.18));
+                p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, C_ACCENT), StrokeKind::Inside);
+            } else if resp.hovered() && !running {
+                p.rect_filled(r, CornerRadius::same(5), C_FIELD_BG);
+            }
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                passes.label(),
+                FontId::proportional(11.5),
+                if active { C_ACCENT } else { C_TEXT2 },
+            );
+            if resp.clicked() && !running {
+                self.bench_passes = i;
+                self.save_settings();
+            }
+            ox += 42.0 + 6.0;
+        }
+        {
+            let p = ui.painter();
+            p.text(
+                Pos2::new(ox + 92.0, opt.center().y),
+                Align2::LEFT_CENTER,
+                t(lang, "BenchSize"),
+                FontId::proportional(11.5),
+                C_TEXT2,
+            );
+        }
+        ox += 92.0 + 84.0;
+        for (i, size) in bench::TestSize::ALL.iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(ox, opt.center().y - 13.0), Vec2::new(66.0, 26.0));
+            let active = self.bench_size == i;
+            let resp = put_button(ui, r, "", Color32::TRANSPARENT, C_TEXT, 11.5, 5);
+            let p = ui.painter();
+            if active {
+                p.rect_filled(r, CornerRadius::same(5), C_ACCENT.linear_multiply(0.18));
+                p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, C_ACCENT), StrokeKind::Inside);
+            } else if resp.hovered() && !running {
+                p.rect_filled(r, CornerRadius::same(5), C_FIELD_BG);
+            }
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                size.label(),
+                FontId::proportional(11.0),
+                if active { C_ACCENT } else { C_TEXT2 },
+            );
+            if resp.clicked() && !running {
+                self.bench_size = i;
+                self.save_settings();
+            }
+            ox += 66.0 + 6.0;
+        }
+
+        // ---- results card
+        let card = Rect::from_min_size(
+            Pos2::new(rect.min.x, opt.max.y + 10.0),
+            Vec2::new(rect.width(), 176.0),
+        );
+        ui.painter().rect_filled(card, CornerRadius::same(6), C_CARD_BG);
+        ui.painter().rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, C_BORDER2), StrokeKind::Inside);
+
+        let col_name = card.min.x + 16.0;
+        let col_read = card.min.x + card.width() * 0.62;
+        let col_write = card.min.x + card.width() * 0.84;
+        {
+            let p = ui.painter();
+            p.text(
+                Pos2::new(col_name, card.min.y + 16.0),
+                Align2::LEFT_CENTER,
+                t(lang, "BenchWorkload"),
+                FontId::proportional(11.0),
+                C_TEXT3,
+            );
+            p.text(
+                Pos2::new(col_read, card.min.y + 16.0),
+                Align2::CENTER_CENTER,
+                t(lang, "BenchRead"),
+                FontId::proportional(11.0),
+                C_TEXT3,
+            );
+            p.text(
+                Pos2::new(col_write, card.min.y + 16.0),
+                Align2::CENTER_CENTER,
+                t(lang, "BenchWrite"),
+                FontId::proportional(11.0),
+                C_TEXT3,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(card.min.x + 12.0, card.min.y + 28.0),
+                    Pos2::new(card.max.x - 12.0, card.min.y + 28.0),
+                ],
+                Stroke::new(1.0, C_BORDER),
+            );
+            for x in [col_read - 30.0, col_write - 30.0] {
+                p.line_segment(
+                    [Pos2::new(x, card.min.y + 28.0), Pos2::new(x, card.max.y - 8.0)],
+                    Stroke::new(1.0, C_BORDER),
+                );
+            }
+        }
+
+        for index in 0..bench::TEST_COUNT {
+            let row = Rect::from_min_size(
+                Pos2::new(card.min.x + 12.0, card.min.y + 32.0 + index as f32 * 34.0),
+                Vec2::new(card.width() - 24.0, 32.0),
+            );
+            let resp = put_button(ui, row, "", Color32::TRANSPARENT, C_TEXT, 12.0, 4);
+            if resp.hovered() && !running {
+                ui.painter().rect_filled(row, CornerRadius::same(4), C_FIELD_BG.linear_multiply(0.6));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let result = self.bench_results[index];
+            let p = ui.painter();
+            p.text(
+                Pos2::new(col_name, row.center().y),
+                Align2::LEFT_CENTER,
+                bench::TEST_NAMES[index],
+                FontId::proportional(12.0),
+                C_TEXT,
+            );
+            p.text(
+                Pos2::new(col_read, row.center().y),
+                Align2::CENTER_CENTER,
+                format_mbps(result.read_mbps),
+                FontId::monospace(12.5),
+                if result.read_mbps > 0.0 { C_TEXT } else { C_TEXT3 },
+            );
+            p.text(
+                Pos2::new(col_write, row.center().y),
+                Align2::CENTER_CENTER,
+                format_mbps(result.write_mbps),
+                FontId::monospace(12.5),
+                if result.write_mbps > 0.0 { C_TEXT } else { C_TEXT3 },
+            );
+            if resp.clicked() && !running {
+                self.start_bench(vec![index]);
+            }
+        }
+
+        // ---- progress bar
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.min.x, card.max.y + 10.0),
+            Vec2::new(rect.width(), 6.0),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(3), C_BORDER);
+        if self.bench_progress > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar.min, Vec2::new(bar.width() * self.bench_progress, 6.0)),
+                CornerRadius::same(3),
+                C_ACCENT,
+            );
+        }
+
+        // ---- status line
+        ui.painter().text(
+            Pos2::new(rect.min.x, bar.max.y + 14.0),
+            Align2::LEFT_CENTER,
+            self.bench_status.as_str(),
+            FontId::proportional(12.0),
+            if running { C_AMBER } else { C_TEXT2 },
+        );
+
+        // ---- log console
+        let log_title_y = bar.max.y + 30.0;
+        ui.painter().text(
+            Pos2::new(rect.min.x, log_title_y),
+            Align2::LEFT_CENTER,
+            t(lang, "BenchLogHeader"),
+            FontId::proportional(12.0),
+            C_TEXT2,
+        );
+        let log_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x, log_title_y + 12.0),
+            Vec2::new(rect.width(), (rect.max.y - log_title_y - 16.0).max(60.0)),
+        );
+        ui.painter().rect_filled(log_rect, CornerRadius::same(6), C_TITLE_BG);
+        ui.painter().rect_stroke(log_rect, CornerRadius::same(6), Stroke::new(1.0, C_BORDER), StrokeKind::Inside);
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(log_rect.shrink(8.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut child, |ui| {
+                for line in &self.bench_logs {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .font(FontId::monospace(11.0))
+                            .color(C_TEXT2),
+                    );
+                }
+            });
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, C_TITLE_BG);
         ui.painter().line_segment(
@@ -2736,9 +3228,12 @@ impl eframe::App for App {
                 } else if self.tab == 1 {
                     let r = content.shrink2(Vec2::new(36.0, 16.0));
                     self.boot_view(ui, r);
-                } else {
+                } else if self.tab == 2 {
                     let r = content.shrink2(Vec2::new(36.0, 14.0));
                     self.cleanup_view(ui, r);
+                } else {
+                    let r = content.shrink2(Vec2::new(36.0, 14.0));
+                    self.bench_view(ui, r);
                 }
                 let foot_rect = Rect::from_min_size(
                     Pos2::new(full.min.x, full.max.y - foot_h),
@@ -2758,9 +3253,28 @@ impl eframe::App for App {
             self.save_settings();
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.bench_cancel.store(true, Ordering::Relaxed);
+        if let Some(root) = self.bench_root.take() {
+            let _ = std::fs::remove_file(root.join("DiskOptimizerBench.tmp"));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ helpers
+fn format_mbps(value: f64) -> String {
+    if value <= 0.0 {
+        "--".to_string()
+    } else if value >= 1000.0 {
+        format!("{:.0}", value)
+    } else if value >= 100.0 {
+        format!("{:.1}", value)
+    } else {
+        format!("{:.2}", value)
+    }
+}
+
 fn lighten(c: Color32, amount: u8) -> Color32 {
     Color32::from_rgb(
         c.r().saturating_add(amount),
