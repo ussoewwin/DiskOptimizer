@@ -1,5 +1,15 @@
 # Changelog
 
+## Version 1.0.6
+
+- **Native Disk Health (S.M.A.R.T.) Tab**: Added a fifth navigation tab (`Disk Health (S.M.A.R.T.)`) powered by a pure Rust Win32 storage health engine (`src/smart.rs`) with zero external binaries. Supports physical drive enumeration with drive-letter mapping, health status & remaining life percentage, temperature, firmware, serial number, power-on hours/cycles, host read/write totals, localized S.M.A.R.T. attribute tables across all 6 languages (`DEC / HEX` toggle), and one-click clipboard report export.
+- **PCIe Link Speed & USB-NVMe 3-Bridge Pass-Through**: Queries negotiated and maximum PCIe link speed/width (`PCIe 4.0 x4 | PCIe 4.0 x4`) via SetupAPI / CfgMgr32 (`DEVPKEY_PciDevice_*`), and adds `IOCTL_SCSI_PASS_THROUGH_DIRECT` pass-through for major USB-NVMe enclosures (**Realtek RTL9210** `0xE4`, **ASMedia ASM236x** `0xE6`, **JMicron JMS583** `0xA1`) alongside standard USB-SATA SAT (`0x85`).
+- **SATA SSD Vendor-Specific S.M.A.R.T. Decoding**: Identifies major SATA SSD vendors (**Samsung**, **Crucial / Micron**, **WD / SanDisk**, **Intel / Solidigm**, **Kingston**, **Kioxia / Toshiba**, and generic Phison/SMI controllers) to decode accurate remaining life percentages and host read/write totals in GB.
+- **Auto-Refresh, Tray Alert Balloons, History Graphs & AAM/APM Control**: Added background auto-refresh (`OFF / 1m / 5m / 10m`), native Win32 `Shell_NotifyIconW` (`NIF_INFO`) warning balloons for high temperature or degraded health, persistent dual Temperature/Health history graphs (`smart_history.csv`), and SATA AAM/APM control via ATA `SET FEATURES (0xEF)`.
+- **RAID / Controller Pass-Through**: Added CSMI SAS/SATA RAID pass-through (`\\.\ScsiN:` `IOCTL_SCSI_MINIPORT` `CSMISAS` `CC_CSMI_SAS_GET_PHY_INFO` / `CC_CSMI_SAS_STP_PASSTHRU`) and Intel RST / VMD NVMe miniport pass-through (`IntelNvm` `NVME_PASS_THROUGH_SRB_IO_CODE`) with serial-based deduplication and enrichment.
+- **Documentation**: Added `png/09_smart.png` and `png/10_smart_graph.png` screenshots and full Disk Health documentation to `README.md`.
+- See [Release Notes v1.0.6](https://github.com/ussoewwin/Windows-Disk-Optimizer/releases/tag/v1.0.6) for details.
+
 ## Version 1.0.5
 
 - **Native Disk Benchmark Tab**: Added a fourth navigation tab (`Benchmark`) powered by a pure Rust Win32 unbuffered asynchronous I/O engine (`src/bench.rs`) using `FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_OVERLAPPED`, and I/O Completion Ports (IOCP) with zero external benchmark binaries.

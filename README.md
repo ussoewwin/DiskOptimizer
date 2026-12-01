@@ -181,6 +181,8 @@ The **Disk Health (S.M.A.R.T.)** tab scans attached physical drives asynchronous
 | SATA / ATA | `IOCTL_ATA_PASS_THROUGH` / `SMART_RCV_DRIVE_DATA` (IDENTIFY, SMART READ DATA, SMART READ THRESHOLDS) |
 | USB-SATA (SAT) | `IOCTL_SCSI_PASS_THROUGH_DIRECT` (`ATA PASS-THROUGH 16`, opcode `0x85`) |
 | USB-NVMe Bridges | `IOCTL_SCSI_PASS_THROUGH_DIRECT` pass-through for Realtek RTL9210 (`0xE4`), ASMedia ASM236x (`0xE6`), and JMicron JMS583 (`0xA1`) |
+| SAS / SATA RAID (CSMI) | `IOCTL_SCSI_MINIPORT` (`CSMISAS` `CC_CSMI_SAS_GET_PHY_INFO` / `CC_CSMI_SAS_STP_PASSTHRU`) over `\\.\ScsiN:` |
+| Intel RST / VMD NVMe | `IOCTL_SCSI_MINIPORT` (`IntelNvm` `NVME_PASS_THROUGH_SRB_IO_CODE`) over `\\.\ScsiN:` |
 
 ### 7. Settings
 
